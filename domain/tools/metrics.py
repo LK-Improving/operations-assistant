@@ -14,6 +14,20 @@ _DAILY = {
     "今天": (15000, 675, 121500),
 }
 
+# 今天、昨天的渠道拆分必须分别加总为上面的访客数和支付买家数。
+_CHANNELS = {
+    "昨天": (
+        ("自然流量", 8000, 480),
+        ("广告流量", 3000, 90),
+        ("活动流量", 1000, 30),
+    ),
+    "今天": (
+        ("自然流量", 7500, 375),
+        ("广告流量", 6000, 240),
+        ("活动流量", 1500, 60),
+    ),
+}
+
 
 @register_tool(roles=["guest", "user", "admin"], tags=["operations", "read"])
 def get_metrics(
@@ -35,4 +49,36 @@ def get_metrics(
         "previous_day": previous,
         "gmv_change_pct": round((gmv / prev_gmv - 1) * 100, 2),
         "conversion_change_pp": round(conversion - prev_buyers / prev_visitors * 100, 2),
+    }
+
+
+@register_tool(roles=["guest", "user", "admin"], tags=["operations", "read"])
+def get_channel_metrics(
+    ctx: RuntimeContext,
+    day: Annotated[Literal["今天", "昨天"], Field(description="模拟日报的统计日")],
+) -> dict[str, str | int | list[dict[str, str | int | float]]]:
+    """只读查询模拟日报的分渠道访客和支付买家，未指定日期时查询昨天。"""
+    del ctx
+    rows = _CHANNELS[day]
+    visitors = sum(item[1] for item in rows)
+    buyers = sum(item[2] for item in rows)
+    overall_visitors, overall_buyers, _gmv = _DAILY[day]
+    if visitors != overall_visitors or buyers != overall_buyers:
+        raise RuntimeError(f"{day}的分渠道数据与整体指标不一致")
+    channels = [
+        {
+            "channel": name,
+            "visitors": channel_visitors,
+            "paying_buyers": channel_buyers,
+            "visitor_share_pct": round(channel_visitors / visitors * 100, 2),
+            "conversion_pct": round(channel_buyers / channel_visitors * 100, 2),
+        }
+        for name, channel_visitors, channel_buyers in rows
+    ]
+    return {
+        "source": "本地模拟数据",
+        "day": day,
+        "visitors": visitors,
+        "paying_buyers": buyers,
+        "channels": channels,
     }

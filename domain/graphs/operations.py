@@ -5,12 +5,21 @@ from collections.abc import AsyncIterator
 from core.context import AgentState, RuntimeContext
 from core.engine import END, CompiledGraph, EngineRuntime, StateGraph
 from core.events import AgentEvent
+from domain.analysis.conversion import (
+    clear_conversion_analysis_for_new_turn,
+    record_conversion_analysis,
+)
+
+# 两层各自声明。当前取值相同，但是独立对象，修改一层不会自动放大另一层。
+GRAPH_ALLOWED_TOOLS = tuple(["get_metrics", "get_channel_metrics"])
+STEP_ALLOWED_TOOLS = tuple(["get_metrics", "get_channel_metrics"])
 
 
 async def operations_agent(
     state: AgentState, ctx: RuntimeContext, runtime: EngineRuntime
 ) -> AsyncIterator[AgentEvent]:
-    tools = ["get_metrics"]
+    clear_conversion_analysis_for_new_turn(state)
+    tools = STEP_ALLOWED_TOOLS
     prompt = runtime.prompts.render(
         "assistant",
         "system",
@@ -28,11 +37,16 @@ async def operations_agent(
         allowed_tools=tools,
     ):
         yield event
+    record_conversion_analysis(state)
 
 
 def build_operations_graph() -> CompiledGraph:
     graph = StateGraph(name="operations_assistant")
-    graph.add_node("operations_agent", operations_agent, allowed_tools=["get_metrics"])
+    graph.add_node(
+        "operations_agent",
+        operations_agent,
+        allowed_tools=GRAPH_ALLOWED_TOOLS,
+    )
     graph.set_entry_point("operations_agent")
     graph.add_conditional_edges(
         "operations_agent",

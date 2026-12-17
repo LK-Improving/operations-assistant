@@ -12,8 +12,8 @@ from core.events import AgentEvent, EventType
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk, ToolCallRequest
 from core.prompts import PromptManager
 from core.registry import ToolRegistry
-from domain.graphs.operations import build_operations_graph
-from domain.tools.metrics import get_metrics
+from domain.graphs.operations import GRAPH_ALLOWED_TOOLS, STEP_ALLOWED_TOOLS, build_operations_graph
+from domain.tools.metrics import get_channel_metrics, get_metrics
 
 _PROMPTS = Path(__file__).resolve().parents[1] / "domain" / "prompts"
 
@@ -22,6 +22,7 @@ def _registry() -> tuple[ToolRegistry, list[str]]:
     registry = ToolRegistry()
     calls: list[str] = []
     registry.register_tool(get_metrics, roles=["guest", "user", "admin"])
+    registry.register_tool(get_channel_metrics, roles=["guest", "user", "admin"])
 
     @registry.register_tool(roles=["guest", "user", "admin"])
     def export_metrics() -> str:
@@ -103,7 +104,7 @@ async def _run(graph: CompiledGraph) -> tuple[AgentState, list[AgentEvent], list
 
 def _assert_metrics_only(state: AgentState, events: list[AgentEvent], calls: list[str], visible: list[list[str]]) -> None:
     assert calls == []
-    assert visible and all(names == ["get_metrics"] for names in visible)
+    assert visible and all(names == ["get_metrics", "get_channel_metrics"] for names in visible)
     results = [event.data for event in events if event.type == EventType.TOOL_RESULT]
     assert [(item["tool_name"], item["error_code"]) for item in results] == [
         ("get_metrics", None),
@@ -120,7 +121,10 @@ def _assert_metrics_only(state: AgentState, events: list[AgentEvent], calls: lis
 
 
 def test_operations_agent_declares_metrics_ceiling() -> None:
-    assert build_operations_graph().node_tools["operations_agent"] == ("get_metrics",)
+    assert GRAPH_ALLOWED_TOOLS == ("get_metrics", "get_channel_metrics")
+    assert STEP_ALLOWED_TOOLS == GRAPH_ALLOWED_TOOLS
+    assert STEP_ALLOWED_TOOLS is not GRAPH_ALLOWED_TOOLS
+    assert build_operations_graph().node_tools["operations_agent"] == GRAPH_ALLOWED_TOOLS
 
 
 @pytest.mark.asyncio

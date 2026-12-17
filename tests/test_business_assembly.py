@@ -88,6 +88,7 @@ def test_operations_tool_registration_stays_idempotent() -> None:
 
     assert before == after
     assert before.count("get_metrics") == 1
+    assert before.count("get_channel_metrics") == 1
     assert not {"lookup_order", "refund_order"}.intersection(before)
 
 
@@ -407,7 +408,8 @@ def test_default_assembly_registers_operations_tools_once() -> None:
                 "second = domain.bootstrap.build_business_assembly(mock_mode=True)",
                 "names = [item['name'] for item in registry.list_tools()]",
                 "assert names.count('get_metrics') == 1, names",
-                "assert set(names) == {'get_metrics'}, names",
+                "assert names.count('get_channel_metrics') == 1, names",
+                "assert set(names) == {'get_metrics', 'get_channel_metrics'}, names",
                 "assert first.graph.name == 'operations_assistant'",
                 "assert set(first.graph.nodes) == {'operations_agent'}",
                 "assert second.graph.name == first.graph.name",

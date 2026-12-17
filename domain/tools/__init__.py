@@ -1,3 +1,3 @@
-from domain.tools.metrics import get_metrics
+from domain.tools.metrics import get_channel_metrics, get_metrics
 
-__all__ = ["get_metrics"]
+__all__ = ["get_channel_metrics", "get_metrics"]
