@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+from core.context import AgentState, RuntimeContext
+from core.engine import END, CompiledGraph, EngineRuntime, GraphEngine, StateGraph
+from core.events import AgentEvent, EventType
+from core.llm import LLMClient, LLMResponse, LLMStreamChunk, ToolCallRequest
+from core.prompts import PromptManager
+from core.registry import ToolRegistry
+from domain.graphs.operations import build_operations_graph
+from domain.tools.metrics import get_metrics
+
+_PROMPTS = Path(__file__).resolve().parents[1] / "domain" / "prompts"
+
+
+def _registry() -> tuple[ToolRegistry, list[str]]:
+    registry = ToolRegistry()
+    calls: list[str] = []
+    registry.register_tool(get_metrics, roles=["guest", "user", "admin"])
+
+    @registry.register_tool(roles=["guest", "user", "admin"])
+    def export_metrics() -> str:
+        calls.append("export_metrics")
+        return "leaked"
+
+    return registry, calls
+
+
+def _engine(graph: CompiledGraph, registry: ToolRegistry) -> tuple[GraphEngine, list[list[str]]]:
+    visible: list[list[str]] = []
+
+    async def mock(messages, tools):
+        visible.append([] if tools is None else [item["function"]["name"] for item in tools])
+        calls = []
+        if not any(message.get("role") == "tool" for message in messages):
+            calls = [
+                ToolCallRequest(
+                    id="metrics-1",
+                    name="get_metrics",
+                    arguments_raw='{"day":"昨天"}',
+                    arguments={"day": "昨天"},
+                ),
+                ToolCallRequest(
+                    id="export-1",
+                    name="export_metrics",
+                    arguments_raw="{}",
+                    arguments={},
+                ),
+            ]
+        yield LLMStreamChunk(
+            type="done",
+            response=LLMResponse(
+                content="" if calls else "指标已核对",
+                tool_calls=calls,
+                finish_reason="tool_calls" if calls else "stop",
+            ),
+        )
+
+    engine = GraphEngine(
+        graph,
+        llm=LLMClient(mock_mode=True, mock_handler=mock),
+        registry=registry,
+        prompts=PromptManager(_PROMPTS),
+    )
+    return engine, visible
+
+
+def _ceiling_graph() -> CompiledGraph:
+    graph = StateGraph(name="operations_assistant")
+    graph.add_node(
+        "operations_agent",
+        _bare_step,
+        allowed_tools=build_operations_graph().node_tools["operations_agent"],
+    )
+    graph.set_entry_point("operations_agent")
+    graph.add_conditional_edges(
+        "operations_agent",
+        lambda state, _ctx: "continue" if state.data.get("needs_continue") else "done",
+        path_map={"continue": "operations_agent", "done": END},
+    )
+    return graph.compile()
+
+
+async def _bare_step(
+    state: AgentState, ctx: RuntimeContext, runtime: EngineRuntime
+) -> AsyncIterator[AgentEvent]:
+    async for event in runtime.run_llm_step(state, ctx, system_prompt="test", node_name="operations_agent"):
+        yield event
+
+
+async def _run(graph: CompiledGraph) -> tuple[AgentState, list[AgentEvent], list[str], list[list[str]]]:
+    registry, calls = _registry()
+    engine, visible = _engine(graph, registry)
+    state = AgentState()
+    events = [event async for event in engine.astream(state, RuntimeContext(), "查询昨天的运营指标")]
+    return state, events, calls, visible
+
+
+def _assert_metrics_only(state: AgentState, events: list[AgentEvent], calls: list[str], visible: list[list[str]]) -> None:
+    assert calls == []
+    assert visible and all(names == ["get_metrics"] for names in visible)
+    results = [event.data for event in events if event.type == EventType.TOOL_RESULT]
+    assert [(item["tool_name"], item["error_code"]) for item in results] == [
+        ("get_metrics", None),
+        ("export_metrics", "TOOL_NOT_ALLOWED"),
+    ]
+    payload = json.loads(results[0]["result"])
+    assert payload["day"] == "昨天" and payload["gmv_yuan"] == 108000
+    assert [message["name"] for message in state.messages if message["role"] == "tool"] == [
+        "get_metrics",
+        "export_metrics",
+    ]
+    assert events[-1].type == EventType.RUN_END
+    assert events[-1].data["status"] == "completed"
+
+
+def test_operations_agent_declares_metrics_ceiling() -> None:
+    assert build_operations_graph().node_tools["operations_agent"] == ("get_metrics",)
+
+
+@pytest.mark.asyncio
+async def test_graph_ceiling_blocks_unlisted_tool() -> None:
+    state, events, calls, visible = await _run(build_operations_graph())
+    _assert_metrics_only(state, events, calls, visible)
+
+
+@pytest.mark.asyncio
+async def test_graph_ceiling_holds_when_step_omits_allowlist() -> None:
+    state, events, calls, visible = await _run(_ceiling_graph())
+    _assert_metrics_only(state, events, calls, visible)

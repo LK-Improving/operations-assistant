@@ -32,7 +32,7 @@ async def operations_agent(
 
 def build_operations_graph() -> CompiledGraph:
     graph = StateGraph(name="operations_assistant")
-    graph.add_node("operations_agent", operations_agent)
+    graph.add_node("operations_agent", operations_agent, allowed_tools=["get_metrics"])
     graph.set_entry_point("operations_agent")
     graph.add_conditional_edges(
         "operations_agent",

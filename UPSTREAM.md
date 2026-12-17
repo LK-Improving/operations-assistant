@@ -16,7 +16,7 @@
 ## 底座与业务边界
 
 - `cli.py` 和 `server/app.py` 共享进程级注册表，业务装配依赖模块导入注册。同进程装配不同业务时可能残留工具。后续可评估由装配显式接收独立注册表。
-- 2026-12-17 已移植工具白名单的执行侧校验，见下文「运行时安全修复」。`operations_agent` 仍只在 `run_llm_step` 传入 `["get_metrics"]`，`add_node` 未设置图级上限。启用其他同角色工具前，仍应补测跨节点调用。
+- 2026-12-17 已移植工具白名单的执行侧校验，见下文「运行时安全修复」。`operations_agent` 现已同时设置图级和步骤级白名单，均为 `["get_metrics"]`。启用其他同角色工具前，仍应补测跨节点调用。
 - 模板的记忆、技能与暂停测试引用示例图、静态 SOP 或 Mock。已切换图与 Mock，静态技能使用测试专属简报夹具。后续可让通用扩展测试使用独立测试图。
 - 当前同步回答在 `answer` 文本中嵌入 JSON 与分析，保留 HTTP 契约。真实模型输出格式仍受提示词约束。若下游需要稳定的机器可读字段，应单独明确响应契约和校验方式。
 - 模拟数据可供 guest、user、admin 试用。接入真实数据前需确认指标定义、统计时区、数据完整性及租户和店铺授权范围。
@@ -42,6 +42,5 @@
 兼容性：
 
 - `add_node(allowed_tools=None)` 表示节点没有额外上限，实际授权仍由该步的 `allowed_tools` 决定。空序列表示禁用全部工具。显式 `None` 的快照表示原批次没有额外限制。
-- `operations_agent` 的图级上限是 `None`，步骤白名单是 `["get_metrics"]`。交集后本批次只能执行 `get_metrics`，查询节点保持可用；同批次其他工具返回 `TOOL_NOT_ALLOWED`，不再只靠模型可见 Schema 拦截。
+- `operations_agent` 的 Graph 级 `allowed_tools=["get_metrics"]`，Step 级 `allowed_tools=["get_metrics"]`。两层授权取交集，任一层都不能扩大另一层的权限。当前交集只允许 `get_metrics`；同批次其他工具返回 `TOOL_NOT_ALLOWED`。步骤层省略 `allowed_tools` 时，图级上限仍然生效。
 - 旧快照没有 `allowed_tools` 时默认是空元组，恢复时禁止重放剩余工具。字段在状态 JSON 内，不需要 Alembic 迁移。本仓库尚无需要保留的在途暂停快照。
-- 若以后同一节点调用 `run_llm_step` 时省略 `allowed_tools`，图级 `None` 不会封顶。要把上限固定在节点上，再给 `add_node` 传入 `allowed_tools=["get_metrics"]`。本次没有改业务图。
