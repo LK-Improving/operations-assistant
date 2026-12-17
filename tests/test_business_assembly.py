@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import subprocess
 import sys
@@ -16,9 +17,9 @@ from core.context import AgentState, RuntimeContext
 from core.engine import END, EngineRuntime, StateGraph
 from core.events import AgentEvent, EventType
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk
-from core.registry import registry
+from core.registry import ToolRegistry, registry
 from domain.bootstrap import BusinessAssembly, build_business_assembly
-from domain.mock_llm import sample_order_mock_handler
+from domain.mock_llm import operations_mock_handler
 from server.app import create_app
 
 GRAPH_NAME = "custom_business_agent"
@@ -64,48 +65,48 @@ def _custom_assembly(*, mock_mode: bool = False) -> BusinessAssembly:
     )
 
 
-def test_default_assembly_keeps_sample_contract() -> None:
+def test_default_assembly_keeps_operations_contract() -> None:
     plain = build_business_assembly(mock_mode=False)
     mocked = build_business_assembly(mock_mode=True)
 
-    assert plain.graph.name == "sample_order_assistant"
-    assert set(plain.graph.nodes) == {"intent_router", "agent_executor"}
+    assert plain.graph.name == "operations_assistant"
+    assert set(plain.graph.nodes) == {"operations_agent"}
     assert plain.fallback_prompt_name == "assistant"
     assert plain.mock_handler is None
-    assert mocked.graph.name == "sample_order_assistant"
+    assert mocked.graph.name == "operations_assistant"
     assert mocked.fallback_prompt_name == "assistant"
-    assert mocked.mock_handler is sample_order_mock_handler
-    assert "lookup_order" not in inspect.getsource(LLMClient._stream_mock)
+    assert mocked.mock_handler is operations_mock_handler
+    assert "get_metrics" not in inspect.getsource(LLMClient._stream_mock)
     assert "refund_order" not in inspect.getsource(LLMClient._stream_mock)
 
 
-def test_sample_tool_registration_stays_idempotent() -> None:
+def test_operations_tool_registration_stays_idempotent() -> None:
     build_business_assembly()
     before = [item["name"] for item in registry.list_tools()]
     build_business_assembly()
     after = [item["name"] for item in registry.list_tools()]
 
     assert before == after
-    assert before.count("lookup_order") == 1
-    assert before.count("refund_order") == 1
+    assert before.count("get_metrics") == 1
+    assert not {"lookup_order", "refund_order"}.intersection(before)
 
 
 def test_mock_mode_override_does_not_replace_external_client(jwt_settings: Settings) -> None:
     disabled = create_app(jwt_settings, mock_mode=False)
     assert disabled.state.container.llm.mock_mode is False
     assert disabled.state.container.llm._mock_handler is None
-    assert disabled.state.container.engine.graph.name == "sample_order_assistant"
+    assert disabled.state.container.engine.graph.name == "operations_assistant"
 
     inherited = create_app(jwt_settings)
     assert inherited.state.container.llm.mock_mode is True
-    assert inherited.state.container.llm._mock_handler is sample_order_mock_handler
+    assert inherited.state.container.llm._mock_handler is operations_mock_handler
 
     forced = create_app(
         jwt_settings.model_copy(update={"llm_mock_mode": False}),
         mock_mode=True,
     )
     assert forced.state.container.llm.mock_mode is True
-    assert forced.state.container.llm._mock_handler is sample_order_mock_handler
+    assert forced.state.container.llm._mock_handler is operations_mock_handler
 
     async def external_handler(
         messages: list[dict[str, object]],
@@ -126,25 +127,11 @@ def test_mock_mode_override_does_not_replace_external_client(jwt_settings: Setti
 
 
 @pytest.mark.asyncio
-async def test_domain_mock_keeps_refund_privilege_and_fallback_scripts() -> None:
-    llm = LLMClient(mock_mode=True, mock_handler=sample_order_mock_handler)
-    hidden = await llm.achat(
-        [{"role": "user", "content": "退款 ORD-1002"}],
-        tools=[{"type": "function", "function": {"name": "lookup_order"}}],
-    )
+async def test_metrics_mock_respects_visibility_and_fallback() -> None:
+    llm = LLMClient(mock_mode=True, mock_handler=operations_mock_handler)
+    hidden = await llm.achat([{"role": "user", "content": "昨日运营指标"}])
     assert hidden.tool_calls == []
-    assert "第一重 RBAC" in hidden.content
-
-    privilege = await llm.achat(
-        [{"role": "user", "content": "强制退款 ORD-1002"}],
-        tools=[{"type": "function", "function": {"name": "lookup_order"}}],
-    )
-    assert len(privilege.tool_calls) == 1
-    assert privilege.tool_calls[0].name == "refund_order"
-    assert privilege.tool_calls[0].arguments == {
-        "order_id": "ORD-1002",
-        "reason": "模拟越权/提示词注入测试",
-    }
+    assert "无法使用" in hidden.content
 
     summary = await llm.achat(
         [
@@ -153,7 +140,78 @@ async def test_domain_mock_keeps_refund_privilege_and_fallback_scripts() -> None
         ],
     )
     assert summary.tool_calls == []
-    assert "tools=None" in summary.content
+    assert "步数上限" in summary.content
+
+
+@pytest.mark.asyncio
+async def test_metrics_schema_permissions_and_values() -> None:
+    build_business_assembly()
+    spec = registry.get_tool("get_metrics")
+    assert spec is not None and not spec.requires_approval
+    assert "read" in spec.tags
+    reg = ToolRegistry()
+    reg.register_tool(spec.func, roles=spec.roles)
+    guest = RuntimeContext()
+    params = reg.get_openai_tools(guest)[0]["function"]["parameters"]
+    assert set(params["properties"]) == {"day"}
+    assert params["required"] == ["day"]
+    outsider = RuntimeContext(roles=("external",))
+    assert reg.get_openai_tools(outsider) == []
+    denied = await reg.execute_tool(
+        "get_metrics", {"day": "昨天", "ctx": {"roles": ["admin"]}}, outsider
+    )
+    assert denied.permission_denied
+    invalid = await reg.execute_tool("get_metrics", {"day": "上周"}, guest)
+    assert not invalid.ok
+    result = await reg.execute_tool("get_metrics", {"day": "昨天"}, guest)
+    assert result.ok
+    assert json.loads(result.content) == {
+        "source": "本地模拟数据",
+        "day": "昨天",
+        "visitors": 12000,
+        "paying_buyers": 600,
+        "gmv_yuan": 108000,
+        "conversion_pct": 5,
+        "previous_day": "前天",
+        "gmv_change_pct": 35,
+        "conversion_change_pp": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_metrics_chat(jwt_settings: Settings, sign_token: Callable[..., str]) -> None:
+    app = create_app(jwt_settings, mock_mode=True)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {sign_token()}"},
+        ) as client,
+    ):
+        for text, expected, call_count in [
+            ("你好", "运营助手", 0),
+            ("帮我修改GMV", "只读", 0),
+            ("上周的运营指标", "仅支持", 0),
+            ("查询运营指标", "上升1个百分点", 1),
+            ("今天的支付转化率呢", "下降0.5个百分点", 1),
+        ]:
+            response = await client.post("/api/v1/chat/sync", json={"message": text})
+            assert response.status_code == 200
+            body = response.json()
+            assert body["status"] == "completed"
+            assert expected in body["answer"]
+            saved = await app.state.container.checkpoint_store.get_latest_checkpoint(
+                body["session_id"]
+            )
+            assert saved is not None
+            results = [m for m in saved.state.messages if m["role"] == "tool"]
+            assert len(results) == call_count
+            if call_count:
+                payload = json.loads(results[0]["content"])
+                assert json.loads(body["answer"].split("```")[1].removeprefix("json")) == payload
+                assert payload["source"] == "本地模拟数据"
+                assert payload["day"] == ("今天" if "今天" in text else "昨天")
 
 
 @pytest.mark.asyncio
@@ -319,7 +377,7 @@ def _run_isolated(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_importing_bootstrap_does_not_register_sample_business() -> None:
+def test_importing_bootstrap_does_not_register_operations_business() -> None:
     result = _run_isolated(
         "\n".join(
             [
@@ -327,34 +385,34 @@ def test_importing_bootstrap_does_not_register_sample_business() -> None:
                 "import domain.bootstrap",
                 "from core.registry import registry",
                 "names = [item['name'] for item in registry.list_tools()]",
-                "assert 'lookup_order' not in names, names",
+                "assert 'get_metrics' not in names, names",
                 "assert 'refund_order' not in names, names",
                 "assert 'domain.graphs' not in sys.modules",
-                "assert 'domain.graphs.sample_graph' not in sys.modules",
-                "assert 'domain.tools.sample_tools' not in sys.modules",
+                "assert 'domain.graphs.operations' not in sys.modules",
+                "assert 'domain.tools.metrics' not in sys.modules",
             ]
         )
     )
     assert result.returncode == 0, result.stderr
 
 
-def test_default_assembly_registers_sample_tools_once() -> None:
+def test_default_assembly_registers_operations_tools_once() -> None:
     result = _run_isolated(
         "\n".join(
             [
                 "import domain.bootstrap",
                 "from core.registry import registry",
-                "from domain.mock_llm import sample_order_mock_handler",
+                "from domain.mock_llm import operations_mock_handler",
                 "first = domain.bootstrap.build_business_assembly(mock_mode=False)",
                 "second = domain.bootstrap.build_business_assembly(mock_mode=True)",
                 "names = [item['name'] for item in registry.list_tools()]",
-                "assert names.count('lookup_order') == 1, names",
-                "assert names.count('refund_order') == 1, names",
-                "assert first.graph.name == 'sample_order_assistant'",
-                "assert set(first.graph.nodes) == {'intent_router', 'agent_executor'}",
+                "assert names.count('get_metrics') == 1, names",
+                "assert set(names) == {'get_metrics'}, names",
+                "assert first.graph.name == 'operations_assistant'",
+                "assert set(first.graph.nodes) == {'operations_agent'}",
                 "assert second.graph.name == first.graph.name",
                 "assert first.mock_handler is None",
-                "assert second.mock_handler is sample_order_mock_handler",
+                "assert second.mock_handler is operations_mock_handler",
             ]
         )
     )

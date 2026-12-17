@@ -14,7 +14,7 @@ from core.engine import GraphEngine
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk
 from core.prompts import PromptManager
 from core.registry import ToolRegistry
-from domain.graphs.sample_graph import build_sample_graph
+from domain.graphs import build_operations_graph
 from extensions.loader import load_enabled_extensions
 from extensions.memory import (
     BaseMemoryExtractor,
@@ -211,7 +211,7 @@ async def test_before_run_top_k_and_char_budget_and_tool_ctx_isolation(tmp_path:
     # 3. before_run Hook 严格遵守 Top-K 条数上限与总字数上限，并注入系统提示词
     llm = _CapturePromptFastLLM()
     engine = GraphEngine(
-        build_sample_graph(),
+        build_operations_graph(),
         llm=llm,
         registry=reg,
         prompts=PromptManager("domain/prompts"),
@@ -264,7 +264,7 @@ async def test_after_run_hook_is_async_non_blocking(tmp_path: Path) -> None:
     reg = ToolRegistry()
     llm = _CapturePromptFastLLM()
     engine = GraphEngine(
-        build_sample_graph(),
+        build_operations_graph(),
         llm=llm,
         registry=reg,
         prompts=PromptManager("domain/prompts"),
@@ -302,7 +302,7 @@ async def test_end_to_end_heuristic_extraction_conflict_override_and_next_turn_r
     )
     llm = _CapturePromptFastLLM()
     engine = GraphEngine(
-        build_sample_graph(),
+        build_operations_graph(),
         llm=llm,
         registry=ToolRegistry(),
         prompts=PromptManager("domain/prompts"),

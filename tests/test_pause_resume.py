@@ -18,7 +18,7 @@ from core.events import AgentEvent, EventType
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk, ToolCallRequest
 from core.prompts import PromptManager
 from core.registry import ToolRegistry
-from domain.mock_llm import sample_order_mock_handler
+from domain.mock_llm import operations_mock_handler
 from server.app import create_app
 from server.middleware import InMemorySessionCancelManager, InMemorySessionLockManager
 
@@ -556,7 +556,7 @@ async def test_server_cancel_releases_lock_and_supports_direct_and_supplement_re
 
 @pytest.mark.asyncio
 async def test_pluggable_mock_handler_and_default_order_mock_compat() -> None:
-    """验证可注入 handler、裸 Mock 的通用流式协议，以及领域订单 Mock 的兼容行为。"""
+    """验证可注入 handler、裸 Mock 的通用流式协议，以及领域指标 Mock 的兼容行为。"""
     seen_messages: list[list[dict[str, Any]]] = []
 
     async def custom_mock_handler(
@@ -600,14 +600,14 @@ async def test_pluggable_mock_handler_and_default_order_mock_compat() -> None:
     assert bare_done.response.tool_calls == []
     assert bare_done.response.content == "".join(bare_deltas)
 
-    domain_llm = LLMClient(mock_mode=True, mock_handler=sample_order_mock_handler)
-    order_resp = await domain_llm.achat(
-        [{"role": "user", "content": "查订单 ORD-1001"}],
-        tools=[{"type": "function", "function": {"name": "lookup_order"}}],
+    domain_llm = LLMClient(mock_mode=True, mock_handler=operations_mock_handler)
+    response = await domain_llm.achat(
+        [{"role": "user", "content": "查今天的运营指标"}],
+        tools=[{"type": "function", "function": {"name": "get_metrics"}}],
     )
-    assert len(order_resp.tool_calls) == 1
-    assert order_resp.tool_calls[0].name == "lookup_order"
-    assert order_resp.tool_calls[0].arguments == {"order_id": "ORD-1001"}
+    assert len(response.tool_calls) == 1
+    assert response.tool_calls[0].name == "get_metrics"
+    assert response.tool_calls[0].arguments == {"day": "今天"}
 
     resume_resp = await domain_llm.achat(
         [{"role": "user", "content": "请紧接上一条已暂停的未完成回复继续输出剩余内容"}]

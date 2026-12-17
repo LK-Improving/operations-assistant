@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from core.engine import CompiledGraph
 from core.llm import MockLLMHandler
-from domain.mock_llm import sample_order_mock_handler
+from domain.mock_llm import operations_mock_handler
 
 
 @dataclass(frozen=True)
@@ -17,11 +17,11 @@ class BusinessAssembly:
 
 
 def build_business_assembly(*, mock_mode: bool = False) -> BusinessAssembly:
-    """装配示例业务图。仅当 mock_mode 为真时附带订单领域 Mock。"""
-    from domain.graphs.sample_graph import build_sample_graph
+    import domain.tools  # noqa: F401 仅在装配时注册业务工具
+    from domain.graphs import build_operations_graph
 
     return BusinessAssembly(
-        graph=build_sample_graph(),
+        graph=build_operations_graph(),
         fallback_prompt_name="assistant",
-        mock_handler=sample_order_mock_handler if mock_mode else None,
+        mock_handler=operations_mock_handler if mock_mode else None,
     )

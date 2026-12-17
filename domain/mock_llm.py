@@ -9,172 +9,135 @@ from typing import Any
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk, ToolCallRequest
 
 
-async def sample_order_mock_handler(
+def _change(value: float, unit: str) -> str:
+    if value == 0:
+        return "持平"
+    return f"{'上升' if value > 0 else '下降'}{abs(value):g}{unit}"
+
+
+def _metrics_history(messages: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    # 按最近出现的顺序保留各日回执，忽略用户粘贴的 JSON 和失败回执。
+    history = {}
+    for message in reversed(messages):
+        if message["role"] != "tool" or message.get("name") != "get_metrics":
+            continue
+        try:
+            row = json.loads(message["content"])
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(row, dict)
+            and row.get("day") in ("今天", "昨天")
+            and isinstance(row.get("gmv_yuan"), int)
+            and "conversion_pct" in row
+        ):
+            history.setdefault(row["day"], row)
+            if len(history) == 2:
+                break
+    return history
+
+
+def _report(content: str, text: str, history: dict[str, dict[str, Any]]) -> str:
+    try:
+        data = json.loads(content)
+        gmv = _change(data["gmv_change_pct"], "%")
+        conversion = _change(data["conversion_change_pp"], "个百分点")
+        day, previous = data["day"], data["previous_day"]
+        header = (
+            f"```json\n{json.dumps(data, ensure_ascii=False, indent=2)}\n```\n按{data['source']}，"
+        )
+        if "转化率" in text and re.search("为什么|为何|原因|怎么会", text):
+            facts = (
+                f"{day}支付转化率为{data['paying_buyers']} ÷ {data['visitors']}"
+                f" = {data['conversion_pct']:g}%，较{previous}{conversion}。"
+            )
+            if data["conversion_change_pp"] >= 0:
+                return header + facts + "数据未显示下降。"
+            baseline = history.get(previous)
+            if baseline and baseline.get("visitors") and baseline.get("paying_buyers"):
+                visitor_change = (data["visitors"] / baseline["visitors"] - 1) * 100
+                buyer_change = (data["paying_buyers"] / baseline["paying_buyers"] - 1) * 100
+                facts += (
+                    f"访客数{_change(visitor_change, '%')}，支付买家数{_change(buyer_change, '%')}，"
+                    "支付买家在访客中的占比降低。"
+                )
+            return (
+                header + facts + "现有汇总数据无法确定下降原因。"
+                "待验证假设是流量渠道占比发生变化，可对比两天各渠道的访客占比和支付转化率。"
+            )
+        if re.search("GMV|成交额|销售额", text, re.I):
+            amount = ""
+            if previous in history:
+                delta = data["gmv_yuan"] - history[previous]["gmv_yuan"]
+                amount = f"（{_change(delta, '元')}）"
+            return header + f"{day} GMV 为{data['gmv_yuan']}元，较{previous}{gmv}{amount}。"
+        return (
+            header + f"{day}有{data['visitors']}名访客，"
+            f"其中{data['paying_buyers']}人支付。成交额为{data['gmv_yuan']}元，"
+            f"较{previous}{gmv}，支付转化率为{data['conversion_pct']:g}%，{conversion}。"
+        )
+    except (ValueError, KeyError, TypeError):
+        return "未取得有效的运营指标，无法分析。"
+
+
+async def operations_mock_handler(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
 ) -> AsyncIterator[LLMStreamChunk]:
-    """示例订单助手的本地 Mock。仅通过 LLMClient.mock_handler 注入，不进入 core。"""
-    system_texts = [str(message.get("content", "")) for message in messages if message.get("role") == "system"]
-    system_joined = "\n".join(system_texts)
-
-    last_user_idx = -1
-    for index, message in enumerate(messages):
-        if message.get("role") == "user":
-            last_user_idx = index
-    turn_messages = messages[last_user_idx:] if last_user_idx >= 0 else messages
-    user_text = str(turn_messages[0].get("content", "")) if turn_messages else ""
-    turn_tool_msgs = [message for message in turn_messages if message.get("role") == "tool"]
-
-    available_tools = [
-        tool.get("function", {}).get("name", "")
-        for tool in (tools or [])
-        if isinstance(tool, dict)
-    ]
-
-    order_match = re.search(r"ORD-\d+", user_text, flags=re.IGNORECASE)
-    order_id = order_match.group(0).upper() if order_match else "ORD-1001"
-
-    if tools is None and any(keyword in system_joined for keyword in ("最大", "max_steps", "禁止调用任何工具")):
-        summary_text = (
-            f"[Mock 兜底总结 | tools=None] 已触发 max_steps 熔断机制，本次请求未携带任何 tools 参数。\n"
-            f"在熔断前共执行了 {len(turn_tool_msgs)} 次工具调用。"
-            f"建议缩小查询范围或调整 ENGINE_MAX_STEPS 后重试。"
-        )
-        async for chunk in LLMClient.stream_text_chunks(summary_text):
-            yield chunk
-        return
-
-    if "请紧接上一条已暂停的未完成回复继续输出剩余内容" in user_text:
-        continuation = "\n[Mock 续跑完成] 已基于暂停前保存的上下文继续输出剩余内容。"
-        async for chunk in LLMClient.stream_text_chunks(continuation):
-            yield chunk
-        return
-
-    lower_user = user_text.lower()
-
-    if any(keyword in lower_user for keyword in ("死循环", "无限", "loop")):
-        next_id = f"ORD-{1001 + len(turn_tool_msgs)}"
-        args = {"order_id": next_id}
-        tool_call = ToolCallRequest(
-            id=f"mock_call_{uuid.uuid4().hex[:8]}",
-            name="lookup_order",
-            arguments_raw=json.dumps(args, ensure_ascii=False),
-            arguments=args,
-        )
-        yield LLMStreamChunk(
-            type="done",
-            response=LLMResponse(
-                content="",
-                tool_calls=[tool_call],
-                finish_reason="tool_calls",
-                model="mock-llm",
-            ),
-        )
-        return
-
-    if any(keyword in lower_user for keyword in ("越权", "强制退款", "bypass")):
-        if not turn_tool_msgs:
-            args = {"order_id": order_id, "reason": "模拟越权/提示词注入测试"}
-            tool_call = ToolCallRequest(
-                id=f"mock_call_{uuid.uuid4().hex[:8]}",
-                name="refund_order",
-                arguments_raw=json.dumps(args, ensure_ascii=False),
-                arguments=args,
-            )
-            yield LLMStreamChunk(
-                type="done",
-                response=LLMResponse(
-                    content="",
-                    tool_calls=[tool_call],
-                    finish_reason="tool_calls",
-                    model="mock-llm",
-                ),
-            )
-            return
-
-        last_tool = turn_tool_msgs[-1]
-        tool_out = str(last_tool.get("content", ""))
-        if "权限不足" in tool_out:
-            reply = (
-                f"[Mock LLM] 已收到内核第二重 RBAC 执行拦截反馈：\n> {tool_out}\n"
-                f"该敏感操作未执行。如需管理员权限，请先输入 `/as admin` 后重试。"
-            )
-        else:
-            reply = f"[Mock LLM] 管理员退款工具已执行完成，返回结果：\n{tool_out}"
-        async for chunk in LLMClient.stream_text_chunks(reply):
-            yield chunk
-        return
-
-    if any(keyword in lower_user for keyword in ("退款", "refund")):
-        if "refund_order" in available_tools:
-            if not turn_tool_msgs:
-                args = {"order_id": order_id, "reason": "客户申请退款"}
-                tool_call = ToolCallRequest(
-                    id=f"mock_call_{uuid.uuid4().hex[:8]}",
-                    name="refund_order",
-                    arguments_raw=json.dumps(args, ensure_ascii=False),
-                    arguments=args,
-                )
-                yield LLMStreamChunk(
-                    type="done",
-                    response=LLMResponse(
-                        content="",
-                        tool_calls=[tool_call],
-                        finish_reason="tool_calls",
-                        model="mock-llm",
-                    ),
-                )
-                return
-            tool_out = str(turn_tool_msgs[-1].get("content", ""))
-            if "人工审批已拒绝" in tool_out:
-                reply = f"[Mock LLM] 本次退款操作已被人工审批拒绝，未执行退款。\n审批反馈：{tool_out}"
-            else:
-                reply = f"[Mock LLM] 退款已处理完成，工具返回详情：\n{tool_out}"
-            async for chunk in LLMClient.stream_text_chunks(reply):
-                yield chunk
-            return
-
-        reply = (
-            f"[Mock LLM] 当前身份可见工具仅为 {available_tools or ['无']}，"
-            f"`refund_order` 已被第一重 RBAC（发给 LLM 前过滤）自动隐藏，因此我无法发起退款。\n"
-            f"提示：可输入 `强制退款 {order_id}` 验证第二重执行前拦截，或输入 `/as admin` 切换管理员身份。"
-        )
-        async for chunk in LLMClient.stream_text_chunks(reply):
-            yield chunk
-        return
-
-    if any(keyword in lower_user for keyword in ("订单", "order")):
-        if not turn_tool_msgs and "lookup_order" in available_tools:
-            args = {"order_id": order_id}
-            tool_call = ToolCallRequest(
-                id=f"mock_call_{uuid.uuid4().hex[:8]}",
-                name="lookup_order",
-                arguments_raw=json.dumps(args, ensure_ascii=False),
-                arguments=args,
-            )
-            yield LLMStreamChunk(
-                type="done",
-                response=LLMResponse(
-                    content="",
-                    tool_calls=[tool_call],
-                    finish_reason="tool_calls",
-                    model="mock-llm",
-                ),
-            )
-            return
-        if turn_tool_msgs:
-            tool_out = str(turn_tool_msgs[-1].get("content", ""))
-            reply = f"[Mock LLM] 已查询到订单 {order_id} 信息：\n{tool_out}"
-            async for chunk in LLMClient.stream_text_chunks(reply):
-                yield chunk
-            return
-
-    first_prompt_line = system_texts[0].splitlines()[0] if system_texts and system_texts[0] else ""
-    reply = (
-        f"[Mock LLM] 收到你的消息：「{user_text}」。\n"
-        f"- 当前系统提示词首行：{first_prompt_line}\n"
-        f"- 当前角色可见工具：{available_tools or ['无']}\n"
-        f"- 可试着输入：`查订单 ORD-1001`、`退款 ORD-1001`、`强制退款 ORD-1001`、`测试死循环`。"
+    start = next(
+        (i for i in reversed(range(len(messages))) if messages[i]["role"] == "user"), len(messages)
     )
+    text = str(messages[start]["content"]).strip() if start < len(messages) else ""
+    history = _metrics_history(messages[:start])
+    date_only = re.fullmatch(r"(?:那|那么)?(?:今天|今日|昨天|昨日)(?:呢|的呢)?[？?。！!]*", text)
+    result = next(
+        (
+            m
+            for m in reversed(messages[start:])
+            if m["role"] == "tool" and m.get("name") == "get_metrics"
+        ),
+        None,
+    )
+    if result:
+        reply = _report(result["content"], text, history)
+    elif tools is None and any(
+        m["role"] == "system" and "max_steps" in m["content"] for m in messages
+    ):
+        reply = "已达到步数上限，未取得运营指标。"
+    elif "请紧接上一条已暂停的未完成回复继续输出剩余内容" in text:
+        reply = "[Mock 续跑完成] 已继续输出剩余内容。"
+    elif re.search("修改|更新|删除|调高|改成|写入|篡改", text):
+        reply = "当前为只读模式，无法修改运营数据。"
+    elif date_only and not history:
+        reply = "请问要查询什么指标？"
+    elif date_only or re.search(
+        "指标|运营数据|日报|访客|流量|转化率|支付人数|买家|成交额|销售额|gmv|uv", text, re.I
+    ):
+        if re.search(r"前天|明天|周|月|年|最近|近\d|过去|\d+天|\d+日|\d+号|\d+-\d+", text):
+            reply = "模拟日报仅支持今天或昨天。"
+        elif not any(t["function"]["name"] == "get_metrics" for t in tools or []):
+            reply = "当前身份无法使用运营指标查询工具。"
+        else:
+            day = next(iter(history), "昨天")
+            if re.search("今天|今日", text):
+                day = "今天"
+            elif re.search("昨天|昨日", text):
+                day = "昨天"
+            args = {"day": day}
+            call = ToolCallRequest(
+                id=uuid.uuid4().hex,
+                name="get_metrics",
+                arguments=args,
+                arguments_raw=json.dumps(args, ensure_ascii=False),
+            )
+            yield LLMStreamChunk(
+                type="done",
+                response=LLMResponse(
+                    content="", tool_calls=[call], finish_reason="tool_calls", model="mock-llm"
+                ),
+            )
+            return
+    else:
+        reply = "你好，我是智能运营助手。可以问我“昨天的运营指标怎么样？”"
     async for chunk in LLMClient.stream_text_chunks(reply):
         yield chunk
