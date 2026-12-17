@@ -8,6 +8,7 @@ from typing import Any
 
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk, ToolCallRequest
 from domain.analysis.conversion import analyze_channel_conversion, format_effect_pp, format_percent
+from domain.analysis.evidence import trusted_answer
 
 
 def _change(value: float, unit: str) -> str:
@@ -263,7 +264,7 @@ async def operations_mock_handler(
                 ),
             )
             return
-        reply = decision
+        reply = trusted_answer(messages) or decision
     elif tools is None and any(
         m["role"] == "system" and "max_steps" in m["content"] for m in messages
     ):
