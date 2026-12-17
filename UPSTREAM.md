@@ -16,7 +16,32 @@
 ## 底座与业务边界
 
 - `cli.py` 和 `server/app.py` 共享进程级注册表，业务装配依赖模块导入注册。同进程装配不同业务时可能残留工具。后续可评估由装配显式接收独立注册表。
-- `core/engine.py` 的 `allowed_tools` 过滤模型可见 Schema，执行阶段按注册表和角色检查，未再次核对节点白名单。默认禁用扩展时本业务只有一个只读工具。启用其他工具前应补测同角色跨节点调用，并评估执行侧限制。
+- 2026-12-17 已移植工具白名单的执行侧校验，见下文「运行时安全修复」。`operations_agent` 仍只在 `run_llm_step` 传入 `["get_metrics"]`，`add_node` 未设置图级上限。启用其他同角色工具前，仍应补测跨节点调用。
 - 模板的记忆、技能与暂停测试引用示例图、静态 SOP 或 Mock。已切换图与 Mock，静态技能使用测试专属简报夹具。后续可让通用扩展测试使用独立测试图。
 - 当前同步回答在 `answer` 文本中嵌入 JSON 与分析，保留 HTTP 契约。真实模型输出格式仍受提示词约束。若下游需要稳定的机器可读字段，应单独明确响应契约和校验方式。
 - 模拟数据可供 guest、user、admin 试用。接入真实数据前需确认指标定义、统计时区、数据完整性及租户和店铺授权范围。
+
+## 2026-12-17 运行时安全修复
+
+同步前工作区干净，HEAD 为 `ae5fee33f384fd529e1bd2b6cda219c5117d5bbd`。模板派生仓库没有共享历史，未执行 `git merge`，也未覆盖业务目录。
+
+- 来源仓库：`LK-Improving/lk-agent-runtime`
+- 来源提交：`fb81c006d9de1cf9c513ac3bcafce831677fe879`（`fix(runtime): enforce tool allowlist across execution and resume`）
+- 来源 PR：https://github.com/LK-Improving/lk-agent-runtime/pull/9 ，合并提交 `bfeba23e05247509680af5d8c036e18b29b06d6a`
+- PR 仅含上述一个提交。本地模板仓库当时的 HEAD 就是该提交，四个文件按提交内容移植。
+
+变更范围仅限：
+
+- `core/engine.py`：节点上限与本批次白名单取交集；执行前拒绝列表外工具；暂停、审批和恢复沿用同一授权。
+- `core/context.py`：`PendingApproval` 与 `PausedState` 增加 `allowed_tools`。
+- `core/checkpoint.py`：审批拒绝或结果未知时，把原批次授权写入暂停快照。
+- `tests/test_tool_replay.py`：覆盖批次交集、暂停/审批恢复、旧快照、RBAC 与缺失节点。
+
+未改 `domain/`、Mock、Prompt、业务测试及其他模板更新。
+
+兼容性：
+
+- `add_node(allowed_tools=None)` 表示节点没有额外上限，实际授权仍由该步的 `allowed_tools` 决定。空序列表示禁用全部工具。显式 `None` 的快照表示原批次没有额外限制。
+- `operations_agent` 的图级上限是 `None`，步骤白名单是 `["get_metrics"]`。交集后本批次只能执行 `get_metrics`，查询节点保持可用；同批次其他工具返回 `TOOL_NOT_ALLOWED`，不再只靠模型可见 Schema 拦截。
+- 旧快照没有 `allowed_tools` 时默认是空元组，恢复时禁止重放剩余工具。字段在状态 JSON 内，不需要 Alembic 迁移。本仓库尚无需要保留的在途暂停快照。
+- 若以后同一节点调用 `run_llm_step` 时省略 `allowed_tools`，图级 `None` 不会封顶。要把上限固定在节点上，再给 `add_node` 传入 `allowed_tools=["get_metrics"]`。本次没有改业务图。
