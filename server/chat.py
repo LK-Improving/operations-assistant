@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -9,6 +10,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from core.context import AgentState, PausedState
+from core.events import EventType
+from domain.operations_view import OperationsView, project_operations
 from server.dependencies import ContainerDep, RuntimeContextDep, ServiceContainer
 
 router = APIRouter(prefix="/api/v1", tags=["chat"])
@@ -75,6 +78,7 @@ class ChatSyncResponse(BaseModel):
     total_steps: int
     checkpoint_id: str | None = None
     pending_approval: dict[str, Any] | None = None
+    operations: OperationsView
 
 
 class CancelSessionRequest(BaseModel):
@@ -238,8 +242,15 @@ async def chat_sse(
                     cancel_event=cancel_event,
                 )
             )
+            closing: str | None = None
             async for event in event_stream:
+                if event.type == EventType.RUN_END:
+                    closing = event.to_sse()
+                    continue
                 yield event.to_sse()
+            yield _operations_frame(state)
+            if closing is not None:
+                yield closing
         finally:
             container.cancel_manager.unregister(session_id, cancel_event)
 
@@ -307,6 +318,7 @@ async def chat_sync(
         pending_approval=(
             state.pending_approval.model_dump() if state.pending_approval else None
         ),
+        operations=project_operations(state),
     )
 
 
@@ -344,6 +356,23 @@ async def cancel_session_run(
         checkpoint_id=latest.checkpoint_id,
         message=f"会话 '{sid}' 当前无运行中任务（最新状态：{latest.status}）。",
     )
+
+
+@router.get("/sessions/{session_id}/operations", response_model=OperationsView)
+async def get_operations_view(session_id: str, container: ContainerDep) -> OperationsView:
+    """返回业务投影。不包含 Checkpoint、消息历史或 trace。"""
+    latest = await container.checkpoint_store.get_latest_checkpoint(session_id)
+    if latest is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "SESSION_NOT_FOUND", "message": f"未找到会话 '{session_id}' 的 Checkpoint。"},
+        )
+    return project_operations(latest.state)
+
+
+def _operations_frame(state: AgentState) -> str:
+    payload = {"type": "operations", "data": project_operations(state).model_dump()}
+    return f"event: operations\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 @router.get("/sessions/{session_id}")

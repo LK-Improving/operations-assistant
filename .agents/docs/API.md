@@ -50,7 +50,13 @@
 
 ### `POST /api/v1/chat/sync`（同步 JSON）
 - **请求体**：同 `ChatRequest`（同样支持 `resume_paused` 续跑）。
-- **200 响应（`ChatSyncResponse`）**：`session_id`、`trace_id`、`status`、`answer`、`total_steps`、`checkpoint_id`、`pending_approval`。
+- **200 响应（`ChatSyncResponse`）**：`session_id`、`trace_id`、`status`、`answer`、`total_steps`、`checkpoint_id`、`pending_approval`，以及业务投影 `operations`。旧字段保持不变。
+- **流结束附加帧**：在最后一帧 `run_end` 之前追加 `event: operations`。`data` 为 `{"type":"operations","data": OperationsView}`，不含 trace、Checkpoint 或消息历史。`run_end` 仍是最后一帧。已有事件类型和字段不变。
+
+### `GET /api/v1/sessions/{session_id}/operations`
+- **用途**：读取与同步接口相同的 `OperationsView`。前端用它渲染指标卡和转化率贡献，不解析回答里的 Markdown。
+- **200 响应**：`source`、`metrics[]`（`day`、`visitors`、`paying_buyers`、`gmv_yuan`、`conversion_pct`、`source`）、`conversion`（`status` 为 `ok`、`insufficient` 或 `not_requested`；成功时含对比日期、三项效应的比例值和既有展示标签）。
+- **404**：会话没有 Checkpoint。
 
 ### `POST /api/v1/sessions/{session_id}/cancel`（显式暂停在途生成）
 - **用途**：供客户端点击“暂停”按钮时立即触发后端取消信号，避免弱网或代理下的断流感知延迟。

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from config.settings import Settings, get_settings
 from core.checkpoint import BaseCheckpointStore, create_checkpoint_store
@@ -142,6 +143,12 @@ def create_app(
 
     # Starlette 后注册的中间件先执行，拒绝未认证请求时不触碰会话锁。
     application.add_middleware(IdentityMiddleware)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Session-Id"],
+    )
     protected = [Depends(get_runtime_context)]
     errors = {401: {"description": "缺少或无效的 Bearer 凭证"}}
     application.include_router(chat_router, dependencies=protected, responses=errors)
