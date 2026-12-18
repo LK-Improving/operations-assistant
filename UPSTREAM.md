@@ -44,3 +44,19 @@
 - `add_node(allowed_tools=None)` 表示节点没有额外上限，实际授权仍由该步的 `allowed_tools` 决定。空序列表示禁用全部工具。显式 `None` 的快照表示原批次没有额外限制。
 - `operations_agent` 的 Graph 级 `allowed_tools=["get_metrics"]`，Step 级 `allowed_tools=["get_metrics"]`。两层授权取交集，任一层都不能扩大另一层的权限。当前交集只允许 `get_metrics`；同批次其他工具返回 `TOOL_NOT_ALLOWED`。步骤层省略 `allowed_tools` 时，图级上限仍然生效。
 - 旧快照没有 `allowed_tools` 时默认是空元组，恢复时禁止重放剩余工具。字段在状态 JSON 内，不需要 Alembic 迁移。本仓库尚无需要保留的在途暂停快照。
+
+## 2026-12-18 流式工具调用协议修复
+
+同步前工作区干净，HEAD 为 `cd4321b4eeba90b214227b85b97727cc6c2f50f3`。两个仓库没有共享历史，未执行 `git merge`，也未覆盖 `domain/`。
+
+- 来源仓库：`LK-Improving/lk-agent-runtime`
+- 来源分支：`fix/llm-stream-protocol`（从 `main` 的 `4f59bdc1fe7a4745c111e57a6c673ed296a4fec6` 拉出，不包含工具白名单分支上的其他提交）
+- 来源提交：`b1aaaa5297ab0e2c0ea81d3fc29aa11a3e85291d`（`fix(runtime): reject ambiguous streamed tool calls`）
+- 移植前本仓库 `core/llm.py` 与该提交的父版本内容一致。
+
+变更范围仅限：
+
+- `core/llm.py`：流式工具调用在拼装完成后校验。缺 index、同一 index 的冲突 id、跨 index 重复 id、非法 JSON、非对象 JSON、空工具名、缺失 function 或缺失 id 时抛出 `LLMProtocolError`，不生成带工具列表的 `done`。空参数字符串仍兼容为 `{}`。
+- `tests/test_llm_stream_assembly.py`：用假客户端覆盖上述分片，不访问网络。
+
+未改分析公式、证据约束、Prompt、Mock 和业务图。真实模型联调用 `scripts/live_conversion_check.py`，只读本地模拟指标，不读取业务数据库，也不记录 API Key。

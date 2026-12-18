@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from openai import AsyncOpenAI
@@ -15,6 +15,10 @@ if TYPE_CHECKING:
 
 class LLMConfigError(RuntimeError):
     """LLM 客户端配置缺失或非法。"""
+
+
+class LLMProtocolError(RuntimeError):
+    """流式工具调用协议不合法，拒绝组装为可执行调用。"""
 
 
 class ToolCallRequest(BaseModel):
@@ -34,6 +38,127 @@ class ToolCallRequest(BaseModel):
                 "arguments": self.arguments_raw,
             },
         }
+
+
+def _remember_protocol_error(errors: list[str], message: str) -> None:
+    if message not in errors:
+        errors.append(message)
+
+
+@dataclass
+class _ToolCallBuffer:
+    call_id: str = ""
+    name: str = ""
+    arguments: str = ""
+    saw_function: bool = False
+    rejected: bool = False
+
+
+def _accumulate_tool_delta(
+    tc_delta: Any,
+    buffers: dict[int, _ToolCallBuffer],
+    errors: list[str],
+) -> None:
+    """按显式 index 聚合增量。缺失或非法 index 不猜测归属。"""
+    index = getattr(tc_delta, "index", None)
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        _remember_protocol_error(errors, "流式工具调用缺少 index，无法确定归属。")
+        return
+
+    buf = buffers.setdefault(index, _ToolCallBuffer())
+    if buf.rejected:
+        return
+
+    incoming_id = getattr(tc_delta, "id", None)
+    if incoming_id:
+        if not isinstance(incoming_id, str):
+            buf.rejected = True
+            _remember_protocol_error(errors, f"流式工具调用 index={index} 的 id 非法。")
+            return
+        if buf.call_id and buf.call_id != incoming_id:
+            buf.rejected = True
+            _remember_protocol_error(errors, f"流式工具调用 index={index} 出现不同的 id。")
+            return
+        if not buf.call_id:
+            buf.call_id = incoming_id
+
+    function = getattr(tc_delta, "function", None)
+    if function is None:
+        return
+    buf.saw_function = True
+    fn_name = getattr(function, "name", None)
+    fn_args = getattr(function, "arguments", None)
+    if isinstance(fn_name, str) and fn_name:
+        buf.name += fn_name
+    elif fn_name not in (None, ""):
+        buf.rejected = True
+        _remember_protocol_error(errors, f"流式工具调用 index={index} 的工具名非法。")
+        return
+    if isinstance(fn_args, str) and fn_args:
+        buf.arguments += fn_args
+    elif fn_args not in (None, ""):
+        buf.rejected = True
+        _remember_protocol_error(errors, f"流式工具调用 index={index} 的参数类型非法。")
+
+
+def _parse_tool_arguments(
+    raw: str,
+    index: int,
+    errors: list[str],
+) -> tuple[str, dict[str, Any]] | None:
+    # 空参数字符串是合规兼容：等价于无参数对象。空白或其他文本不在此列。
+    if raw == "":
+        return "{}", {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        _remember_protocol_error(errors, f"流式工具调用 index={index} 的参数不是合法 JSON。")
+        return None
+    if not isinstance(parsed, dict):
+        _remember_protocol_error(errors, f"流式工具调用 index={index} 的参数必须是 JSON 对象。")
+        return None
+    return raw, parsed
+
+
+def _finalize_streamed_tool_calls(
+    buffers: dict[int, _ToolCallBuffer],
+    errors: list[str],
+) -> list[ToolCallRequest]:
+    """拼装结束后统一校验。任一调用不合法则整批失败，不返回可执行子集。"""
+    seen_ids: dict[str, int] = {}
+    assembled: list[ToolCallRequest] = []
+    for index in sorted(buffers):
+        buf = buffers[index]
+        if buf.rejected:
+            continue
+        if not buf.saw_function:
+            _remember_protocol_error(errors, f"流式工具调用 index={index} 缺少 function。")
+            continue
+        if not buf.name.strip():
+            _remember_protocol_error(errors, f"流式工具调用 index={index} 的工具名为空。")
+            continue
+        if not buf.call_id.strip():
+            _remember_protocol_error(errors, f"流式工具调用 index={index} 缺少 id。")
+            continue
+        if buf.call_id in seen_ids:
+            _remember_protocol_error(errors, "流式工具调用在不同 index 上出现重复 id，拒绝合并。")
+            continue
+        seen_ids[buf.call_id] = index
+        parsed = _parse_tool_arguments(buf.arguments, index, errors)
+        if parsed is None:
+            continue
+        raw_args, arguments = parsed
+        assembled.append(
+            ToolCallRequest(
+                id=buf.call_id,
+                name=buf.name,
+                arguments_raw=raw_args,
+                arguments=arguments,
+            )
+        )
+    if errors:
+        raise LLMProtocolError("；".join(errors))
+    return assembled
 
 
 class LLMResponse(BaseModel):
@@ -58,16 +183,6 @@ MockLLMHandler = Callable[
     [list[dict[str, Any]], list[dict[str, Any]] | None],
     AsyncIterator[LLMStreamChunk],
 ]
-
-
-def _safe_parse_json_dict(raw: str) -> dict[str, Any]:
-    if not raw or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    except json.JSONDecodeError:
-        return {}
 
 
 class LLMClient:
@@ -167,7 +282,8 @@ class LLMClient:
         stream = await client.chat.completions.create(**request_kwargs)
 
         content_parts: list[str] = []
-        tool_call_buffers: dict[int, dict[str, str]] = {}
+        tool_call_buffers: dict[int, _ToolCallBuffer] = {}
+        protocol_errors: list[str] = []
         finish_reason: str | None = None
         usage_dict: dict[str, int] | None = None
 
@@ -193,33 +309,11 @@ class LLMClient:
                 content_parts.append(delta.content)
                 yield LLMStreamChunk(type="text_delta", delta=delta.content)
 
-            if delta.tool_calls:
+            if getattr(delta, "tool_calls", None):
                 for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index
-                    buf = tool_call_buffers.setdefault(
-                        idx,
-                        {"id": "", "name": "", "arguments": ""},
-                    )
-                    if tc_delta.id:
-                        buf["id"] = tc_delta.id
-                    if tc_delta.function:
-                        if tc_delta.function.name:
-                            buf["name"] += tc_delta.function.name
-                        if tc_delta.function.arguments:
-                            buf["arguments"] += tc_delta.function.arguments
+                    _accumulate_tool_delta(tc_delta, tool_call_buffers, protocol_errors)
 
-        tool_calls: list[ToolCallRequest] = []
-        for idx in sorted(tool_call_buffers.keys()):
-            buf = tool_call_buffers[idx]
-            raw_args = buf["arguments"] or "{}"
-            tool_calls.append(
-                ToolCallRequest(
-                    id=buf["id"] or f"call_{uuid.uuid4().hex[:8]}",
-                    name=buf["name"],
-                    arguments_raw=raw_args,
-                    arguments=_safe_parse_json_dict(raw_args),
-                )
-            )
+        tool_calls = _finalize_streamed_tool_calls(tool_call_buffers, protocol_errors)
 
         yield LLMStreamChunk(
             type="done",
