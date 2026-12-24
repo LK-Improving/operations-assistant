@@ -1,12 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  BarChart3,
   CheckCircle2,
   FileText,
   Layers,
   Loader2,
+  Play,
+  Plus,
   RefreshCw,
   Search,
+  Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { AssistantFooter } from '@/components/AssistantFooter';
 import {
@@ -18,6 +23,8 @@ import {
 import { useWorkbench } from '@/context/WorkbenchContext';
 import {
   ApiHttpError,
+  evaluateKnowledgeRetrieval,
+  fetchKnowledgeEvalPresets,
   fetchSessionOperations,
   fetchSessionSnapshot,
   listKnowledgeBases,
@@ -25,11 +32,28 @@ import {
 } from '@/services/api';
 import type {
   KnowledgeBase,
+  KnowledgeEvalResponse,
   KnowledgeSearchResponse,
   OperationsView,
   SessionSnapshotResponse,
 } from '@/types/protocol';
 import type { ApprovalCardBlock, ApprovalStatus, UiBlock } from '@/types/uiBlocks';
+
+interface EditableEvalCase {
+  id: string;
+  query: string;
+  expectedDocTitle: string;
+  expectedKeywordsText: string;
+}
+
+function makeEvalRowId(): string {
+  return `eval-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function formatPct(value: number): string {
+  if (!Number.isFinite(value)) return '0.0%';
+  return `${(value * 100).toFixed(1)}%`;
+}
 
 function formatScore(value: number | null): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
@@ -43,7 +67,7 @@ function formatScore(value: number | null): string {
  */
 export default function RetrievalDebugPage() {
   const { connection, activeSession, goToLogin } = useWorkbench();
-  const [activeTab, setActiveTab] = useState<'rag' | 'sandbox'>('rag');
+  const [activeTab, setActiveTab] = useState<'rag' | 'eval' | 'sandbox'>('rag');
 
   // --- Tab 1: 知识检索调试 ---
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
@@ -51,12 +75,24 @@ export default function RetrievalDebugPage() {
   const [query, setQuery] = useState('');
   const [topK, setTopK] = useState(5);
   const [includeIndexed, setIncludeIndexed] = useState(false);
-  const [useRerank, setUseRerank] = useState(false);
+  const [useRerank, setUseRerank] = useState(true);
   const [searching, setSearching] = useState(false);
   const [ragError, setRagError] = useState<{ text: string; needsConfig?: boolean } | null>(null);
   const [searchResult, setSearchResult] = useState<KnowledgeSearchResponse | null>(null);
 
-  // --- Tab 2: 既有会话投影与沙箱 ---
+  // --- Tab 2: 评测指标（Hit@K / MRR@K）---
+  const [evalKbId, setEvalKbId] = useState<string>('');
+  const [evalTopK, setEvalTopK] = useState(5);
+  const [evalUseRerank, setEvalUseRerank] = useState(true);
+  const [availableDocTitles, setAvailableDocTitles] = useState<string[]>([]);
+  const [evalCases, setEvalCases] = useState<EditableEvalCase[]>([]);
+  const [loadingPresets, setLoadingPresets] = useState(false);
+  const [presetsLoadedOnce, setPresetsLoadedOnce] = useState(false);
+  const [evaluating, setEvaluating] = useState(false);
+  const [evalError, setEvalError] = useState<string | null>(null);
+  const [evalResult, setEvalResult] = useState<KnowledgeEvalResponse | null>(null);
+
+  // --- Tab 3: 既有会话投影与沙箱 ---
   const [snapshot, setSnapshot] = useState<SessionSnapshotResponse | null>(null);
   const [ops, setOps] = useState<OperationsView | null>(null);
   const [loading, setLoading] = useState(false);
@@ -81,6 +117,81 @@ export default function RetrievalDebugPage() {
       });
   }, [apiOpts]);
 
+  const loadEvalPresets = useCallback(
+    async (kbOverride?: string) => {
+      if (!apiOpts.token.trim()) return;
+      const targetKb = kbOverride !== undefined ? kbOverride : evalKbId;
+      setLoadingPresets(true);
+      setEvalError(null);
+      try {
+        const res = await fetchKnowledgeEvalPresets(apiOpts, {
+          kbId: targetKb || undefined,
+          limit: 8,
+        });
+        setAvailableDocTitles(res.available_doc_titles ?? []);
+        setEvalCases(
+          res.cases.map((item) => ({
+            id: makeEvalRowId(),
+            query: item.query,
+            expectedDocTitle: item.expected_doc_title || '',
+            expectedKeywordsText: (item.expected_keywords ?? []).join(', '),
+          })),
+        );
+        setPresetsLoadedOnce(true);
+      } catch (err) {
+        setEvalError(err instanceof Error ? err.message : '加载推荐评测用例失败');
+      } finally {
+        setLoadingPresets(false);
+      }
+    },
+    [apiOpts, evalKbId],
+  );
+
+  useEffect(() => {
+    if (activeTab === 'eval' && !presetsLoadedOnce && apiOpts.token.trim()) {
+      void loadEvalPresets();
+    }
+  }, [activeTab, apiOpts.token, loadEvalPresets, presetsLoadedOnce]);
+
+  async function handleRunEvaluation() {
+    if (!apiOpts.token.trim()) {
+      goToLogin();
+      return;
+    }
+    const payloadCases = evalCases
+      .map((row) => ({
+        query: row.query.trim(),
+        expected_doc_title: row.expectedDocTitle.trim() || undefined,
+        expected_keywords: row.expectedKeywordsText
+          .split(/[,，、;；]+/)
+          .map((kw) => kw.trim())
+          .filter(Boolean),
+      }))
+      .filter((c) => c.query.length > 0);
+
+    if (payloadCases.length === 0) {
+      setEvalError('请至少填写 1 条有效评测问题和期望文档/关键词。');
+      return;
+    }
+
+    setEvaluating(true);
+    setEvalError(null);
+    try {
+      const res = await evaluateKnowledgeRetrieval(apiOpts, {
+        kb_id: evalKbId || undefined,
+        top_k: evalTopK,
+        use_rerank: evalUseRerank,
+        cases: payloadCases,
+      });
+      setEvalResult(res);
+    } catch (err) {
+      setEvalResult(null);
+      setEvalError(err instanceof Error ? err.message : '检索评测失败');
+    } finally {
+      setEvaluating(false);
+    }
+  }
+
   async function handleSearch(event: React.FormEvent) {
     event.preventDefault();
     if (!apiOpts.token.trim()) {
@@ -97,7 +208,7 @@ export default function RetrievalDebugPage() {
         query: cleaned,
         top_k: topK,
         include_indexed: includeIndexed,
-        use_rerank: useRerank ? true : undefined,
+        use_rerank: useRerank,
       });
       setSearchResult(res);
     } catch (err) {
@@ -297,6 +408,18 @@ export default function RetrievalDebugPage() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('eval')}
+            className={`inline-flex items-center gap-xs px-lg py-xs rounded font-label text-label-md transition-colors ${
+              activeTab === 'eval'
+                ? 'bg-primary text-on-primary'
+                : 'text-on-surface-muted hover:bg-surface-subtle hover:text-on-surface'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4" aria-hidden="true" />
+            <span>评测指标（Hit@5 / MRR@5）</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('sandbox')}
             className={`inline-flex items-center gap-xs px-lg py-xs rounded font-label text-label-md transition-colors ${
               activeTab === 'sandbox'
@@ -390,7 +513,7 @@ export default function RetrievalDebugPage() {
                       onChange={(e) => setUseRerank(e.target.checked)}
                       className="rounded border-border-subtle text-primary focus:ring-primary"
                     />
-                    <span>启用词项覆盖重排（Rerank）</span>
+                    <span>启用语义精排（Rerank）</span>
                   </label>
                 </div>
               </form>
@@ -426,6 +549,7 @@ export default function RetrievalDebugPage() {
                   </div>
                   <div className="font-mono text-mono-sm">
                     {searchResult.backend} · {searchResult.embedding_model} ({searchResult.embedding_dims}d)
+                    {searchResult.reranker_model ? ` · rerank: ${searchResult.reranker_model}` : ''}
                   </div>
                 </div>
 
@@ -505,6 +629,396 @@ export default function RetrievalDebugPage() {
                     </article>
                   ))
                 )}
+              </section>
+            ) : null}
+          </>
+        ) : activeTab === 'eval' ? (
+          <>
+            {/* Tab 2：检索质量评测（Hit@K / MRR@K + 三路召回对比） */}
+            <section className="bg-surface border border-border-subtle rounded-md shadow-sm p-xl flex flex-col gap-md">
+              <div className="flex flex-wrap items-start justify-between gap-md">
+                <div>
+                  <h1 className="m-0 font-headline text-headline-md text-on-surface">
+                    检索质量评测（命中率@{evalTopK} &amp; MRR@{evalTopK}）
+                  </h1>
+                  <p className="m-0 mt-xs font-label text-label-sm text-on-surface-muted">
+                    使用真实知识库批量执行评测，对比「混合检索 RRF / 纯语义向量 / 纯 BM25」在 Top-{evalTopK} 的命中率与首位倒数排名均值。
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-sm">
+                  <button
+                    type="button"
+                    disabled={loadingPresets || evaluating}
+                    onClick={() => void loadEvalPresets()}
+                    className="inline-flex items-center gap-xs px-md py-xs rounded border border-border-subtle bg-surface text-on-surface hover:bg-surface-subtle disabled:opacity-50 font-label text-label-sm"
+                  >
+                    {loadingPresets ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
+                    )}
+                    <span>刷新推荐评测集</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={evaluating || evalCases.length === 0}
+                    onClick={() => void handleRunEvaluation()}
+                    className="inline-flex items-center gap-xs px-lg py-xs rounded bg-primary text-on-primary hover:bg-primary-hover disabled:opacity-50 font-label text-label-md"
+                  >
+                    {evaluating ? (
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Play className="w-4 h-4" aria-hidden="true" />
+                    )}
+                    <span>{evaluating ? '评测运行中…' : '运行评测'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-lg text-label-sm font-label text-on-surface-muted">
+                <select
+                  aria-label="评测知识库范围"
+                  value={evalKbId}
+                  onChange={(e) => {
+                    const nextKb = e.target.value;
+                    setEvalKbId(nextKb);
+                    void loadEvalPresets(nextKb);
+                  }}
+                  className="w-60 rounded border border-border-subtle bg-surface px-md py-xs text-body-sm text-on-surface focus:outline-none focus:border-primary"
+                >
+                  <option value="">全部可见知识库</option>
+                  {bases.map((kb) => (
+                    <option key={kb.kb_id} value={kb.kb_id}>
+                      {kb.name}（已发布 {kb.published_doc_count}）
+                    </option>
+                  ))}
+                </select>
+
+                <label className="inline-flex items-center gap-xs">
+                  <span>Top-K</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={evalTopK}
+                    onChange={(e) =>
+                      setEvalTopK(Math.max(1, Math.min(20, Number(e.target.value) || 5)))
+                    }
+                    className="w-16 rounded border border-border-subtle bg-canvas-bg px-sm py-[2px] font-mono text-mono-sm text-on-surface tabular-nums"
+                  />
+                </label>
+
+                <label className="inline-flex items-center gap-xs cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={evalUseRerank}
+                    onChange={(e) => setEvalUseRerank(e.target.checked)}
+                    className="rounded border-border-subtle text-primary focus:ring-primary"
+                  />
+                  <span>启用语义精排（Rerank）</span>
+                </label>
+              </div>
+
+              <datalist id="eval-available-doc-titles">
+                {availableDocTitles.map((title) => (
+                  <option key={title} value={title} />
+                ))}
+              </datalist>
+
+              {/* 可编辑评测用例表 */}
+              <div className="rounded border border-border-subtle overflow-hidden">
+                <div className="bg-canvas-bg px-md py-xs border-b border-border-subtle flex items-center justify-between gap-sm">
+                  <span className="font-label text-label-sm text-on-surface-muted">
+                    评测用例清单（共 {evalCases.length} 题 · 「期望文档标题」选填，不限文档请留空；关键词忽略空格差异）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEvalCases((prev) => [
+                        ...prev,
+                        { id: makeEvalRowId(), query: '', expectedDocTitle: '', expectedKeywordsText: '' },
+                      ])
+                    }
+                    className="inline-flex items-center gap-xs px-sm py-[2px] rounded text-primary hover:bg-primary/10 font-label text-label-sm shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>添加用例</span>
+                  </button>
+                </div>
+
+                {evalCases.length > 0 ? (
+                  <div className="hidden md:grid md:grid-cols-[28px_1fr_190px_190px_32px] gap-sm px-md py-xs bg-canvas-bg/60 border-b border-border-subtle font-label text-[11px] text-on-surface-muted">
+                    <span>#</span>
+                    <span>查询问题</span>
+                    <span>期望文档标题（选填，下拉可选）</span>
+                    <span>期望关键词（逗号分隔，忽略空格）</span>
+                    <span />
+                  </div>
+                ) : null}
+
+                {evalCases.length === 0 ? (
+                  <div className="p-lg text-center text-body-sm text-on-surface-muted">
+                    {loadingPresets
+                      ? '正在基于已发布文档生成推荐评测用例…'
+                      : '暂无评测用例，可点击「刷新推荐评测集」或「添加用例」。'}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-border-subtle max-h-[280px] overflow-y-auto">
+                    {evalCases.map((row, idx) => (
+                      <div
+                        key={row.id}
+                        className="px-md py-sm grid grid-cols-1 md:grid-cols-[28px_1fr_190px_190px_32px] gap-sm items-center bg-surface"
+                      >
+                        <span className="font-mono text-mono-sm text-on-surface-muted tabular-nums">
+                          #{idx + 1}
+                        </span>
+                        <input
+                          type="text"
+                          value={row.query}
+                          placeholder="输入测试问题，例如：公网IP是什么？"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEvalCases((prev) =>
+                              prev.map((item) => (item.id === row.id ? { ...item, query: val } : item)),
+                            );
+                          }}
+                          className="rounded border border-border-subtle bg-canvas-bg px-sm py-xs text-body-sm text-on-surface focus:outline-none focus:border-primary"
+                        />
+                        <input
+                          type="text"
+                          list="eval-available-doc-titles"
+                          value={row.expectedDocTitle}
+                          placeholder={
+                            availableDocTitles[0]
+                              ? `留空不限，如：${availableDocTitles[0]}`
+                              : '留空不限文档标题'
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEvalCases((prev) =>
+                              prev.map((item) =>
+                                item.id === row.id ? { ...item, expectedDocTitle: val } : item,
+                              ),
+                            );
+                          }}
+                          className="rounded border border-border-subtle bg-canvas-bg px-sm py-xs text-body-sm text-on-surface focus:outline-none focus:border-primary"
+                        />
+                        <input
+                          type="text"
+                          value={row.expectedKeywordsText}
+                          placeholder="期望关键词（忽略空格）"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEvalCases((prev) =>
+                              prev.map((item) =>
+                                item.id === row.id
+                                  ? { ...item, expectedKeywordsText: val }
+                                  : item,
+                              ),
+                            );
+                          }}
+                          className="rounded border border-border-subtle bg-canvas-bg px-sm py-xs text-body-sm text-on-surface focus:outline-none focus:border-primary"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`删除第 ${idx + 1} 条评测用例`}
+                          onClick={() =>
+                            setEvalCases((prev) => prev.filter((item) => item.id !== row.id))
+                          }
+                          className="p-xs rounded text-on-surface-muted hover:text-error hover:bg-error-container/60"
+                        >
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {evalError ? (
+                <div className="rounded bg-warning-container/70 border border-warning-border px-md py-sm flex items-center gap-sm text-body-sm text-on-warning-container">
+                  <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="break-words">{evalError}</span>
+                </div>
+              ) : null}
+            </section>
+
+            {/* 评测结果展示区 */}
+            {evalResult ? (
+              <section className="flex flex-col gap-md">
+                {/* 1. 核心指标卡：Hit@K / MRR@K / 平均耗时 */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-md">
+                  <div className="rounded-md border border-primary/25 bg-surface shadow-sm p-lg">
+                    <div className="font-label text-label-sm text-on-surface-muted">
+                      命中率@{evalResult.top_k}（Hit@{evalResult.top_k}）
+                    </div>
+                    <div className="mt-xs font-headline text-[28px] leading-[34px] font-semibold text-primary tabular-nums">
+                      {formatPct(evalResult.hit_rate_at_k)}
+                    </div>
+                    <div className="mt-xs font-label text-label-sm text-on-surface-muted tabular-nums">
+                      命中 {evalResult.hit_count} / {evalResult.total_cases} 题 · Top-{evalResult.top_k} 内命中相关切片占比
+                    </div>
+                  </div>
+
+                  <div className="rounded-md border border-border-subtle bg-surface shadow-sm p-lg">
+                    <div className="font-label text-label-sm text-on-surface-muted">
+                      MRR@{evalResult.top_k}（平均倒数排名）
+                    </div>
+                    <div className="mt-xs font-headline text-[28px] leading-[34px] font-semibold text-on-surface tabular-nums">
+                      {evalResult.mrr_at_k.toFixed(4)}
+                    </div>
+                    <div className="mt-xs font-label text-label-sm text-on-surface-muted">
+                      越接近 1.0 表示正确答案越稳居第 1 位（mean of 1/rank）
+                    </div>
+                  </div>
+
+                  <div className="rounded-md border border-border-subtle bg-surface shadow-sm p-lg">
+                    <div className="font-label text-label-sm text-on-surface-muted">
+                      平均单题检索耗时
+                    </div>
+                    <div className="mt-xs font-headline text-[28px] leading-[34px] font-semibold text-on-surface tabular-nums">
+                      {evalResult.avg_latency_ms.toFixed(1)} ms
+                    </div>
+                    <div className="mt-xs font-mono text-mono-sm text-on-surface-muted truncate">
+                      {evalResult.backend} · {evalResult.embedding_model} ({evalResult.embedding_dims}d)
+                      {evalResult.reranker_model ? ` + ${evalResult.reranker_model}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2. 三路召回对比条（混合 vs 纯向量 vs 纯 BM25） */}
+                <div className="rounded-md border border-border-subtle bg-surface shadow-sm p-lg flex flex-col gap-md">
+                  <div className="flex flex-wrap items-center justify-between gap-sm">
+                    <h2 className="m-0 font-headline text-headline-sm text-on-surface">
+                      三路召回对比（同批次真实结果）
+                    </h2>
+                    <span className="font-label text-label-sm text-on-surface-muted tabular-nums">
+                      总耗时 {evalResult.elapsed_ms.toFixed(1)} ms
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-sm">
+                    {evalResult.mode_comparison.map((item) => (
+                      <div
+                        key={item.mode}
+                        className={`rounded border p-md flex flex-col gap-xs ${
+                          item.mode === 'hybrid'
+                            ? 'border-primary/30 bg-primary-container/25'
+                            : 'border-border-subtle bg-canvas-bg'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-sm">
+                          <span className="font-label text-label-md font-medium text-on-surface">
+                            {item.label}
+                          </span>
+                          <div className="flex items-center gap-lg font-mono text-mono-sm tabular-nums">
+                            <span>
+                              Hit@{evalResult.top_k}: <strong>{formatPct(item.hit_rate_at_k)}</strong> ({item.hit_count}/{item.total_cases})
+                            </span>
+                            <span>
+                              MRR@{evalResult.top_k}: <strong>{item.mrr_at_k.toFixed(4)}</strong>
+                            </span>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-md pt-xs">
+                          <div>
+                            <div className="h-2 rounded-full bg-border-subtle/60 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-primary transition-all"
+                                style={{ width: `${Math.max(2, Math.round(item.hit_rate_at_k * 100))}%` }}
+                              />
+                            </div>
+                            <div className="mt-1 font-label text-[11px] text-on-surface-muted">
+                              Hit@{evalResult.top_k}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="h-2 rounded-full bg-border-subtle/60 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-sidebar-bg transition-all"
+                                style={{ width: `${Math.max(2, Math.round(item.mrr_at_k * 100))}%` }}
+                              />
+                            </div>
+                            <div className="mt-1 font-label text-[11px] text-on-surface-muted">
+                              MRR@{evalResult.top_k}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 3. 逐题命中与排名明细 */}
+                <div className="rounded-md border border-border-subtle bg-surface shadow-sm overflow-hidden">
+                  <div className="px-lg py-md border-b border-border-subtle flex items-center justify-between">
+                    <h2 className="m-0 font-headline text-headline-sm text-on-surface">
+                      逐题命中与倒数排名明细
+                    </h2>
+                    <span className="font-label text-label-sm text-on-surface-muted">
+                      展示混合首位命中排名、RR 及单路排名对比
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-left">
+                      <thead>
+                        <tr className="bg-canvas-bg border-b border-border-subtle font-label text-label-sm text-on-surface-muted">
+                          <th className="px-md py-sm font-medium">查询问题与期望目标</th>
+                          <th className="px-md py-sm font-medium whitespace-nowrap">混合排名</th>
+                          <th className="px-md py-sm font-medium whitespace-nowrap">RR@{evalResult.top_k}</th>
+                          <th className="px-md py-sm font-medium whitespace-nowrap">向量 / BM25</th>
+                          <th className="px-md py-sm font-medium">Top-1 命中预览</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border-subtle text-body-sm">
+                        {evalResult.cases.map((c, idx) => (
+                          <tr key={`${c.query}-${idx}`} className="align-top hover:bg-canvas-bg/60">
+                            <td className="px-md py-sm max-w-[300px]">
+                              <div className="font-medium text-on-surface">{c.query}</div>
+                              <div className="mt-1 font-label text-[12px] text-on-surface-muted">
+                                {c.expected_summary}
+                              </div>
+                            </td>
+                            <td className="px-md py-sm whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-sm py-[2px] rounded-full border font-mono text-mono-sm tabular-nums ${
+                                  c.hit
+                                    ? 'bg-success-container text-on-success-container border-success/20'
+                                    : 'bg-error-container text-error border-error-border'
+                                }`}
+                              >
+                                {c.first_hit_rank ? `#${c.first_hit_rank}` : '未命中'}
+                              </span>
+                            </td>
+                            <td className="px-md py-sm font-mono text-mono-sm text-on-surface tabular-nums whitespace-nowrap">
+                              {c.reciprocal_rank.toFixed(4)}
+                            </td>
+                            <td className="px-md py-sm font-mono text-mono-sm text-on-surface-muted tabular-nums whitespace-nowrap">
+                              {c.vector_rank ? `#${c.vector_rank}` : '—'} /{' '}
+                              {c.bm25_rank ? `#${c.bm25_rank}` : '—'}
+                            </td>
+                            <td className="px-md py-sm max-w-[320px]">
+                              <div className="font-label text-[12px] font-medium text-on-surface truncate">
+                                {c.top_hit_title || '无命中'}
+                                {c.top_hit_chunk_id ? (
+                                  <span className="ml-xs font-mono text-on-surface-muted">
+                                    ({c.top_hit_chunk_id})
+                                  </span>
+                                ) : null}
+                              </div>
+                              {c.top_hit_snippet ? (
+                                <div className="mt-1 text-[12px] text-on-surface-muted line-clamp-2">
+                                  {c.top_hit_snippet}
+                                </div>
+                              ) : null}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               </section>
             ) : null}
           </>

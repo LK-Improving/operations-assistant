@@ -284,12 +284,79 @@ export interface KnowledgeSearchResponse {
   include_indexed: boolean;
   embedding_model: string;
   embedding_dims: number;
+  reranker_model?: string;
   backend: string;
   top_k_applied: number;
   bm25_candidates: number;
   vector_candidates: number;
   elapsed_ms: number;
   hits: KnowledgeSearchHit[];
+}
+
+export interface KnowledgeEvalCaseInput {
+  query: string;
+  expected_doc_id?: string | null;
+  expected_doc_title?: string | null;
+  expected_chunk_id?: string | null;
+  expected_keywords?: string[];
+}
+
+export interface KnowledgeEvalRequest {
+  kb_id?: string | null;
+  top_k?: number;
+  include_indexed?: boolean;
+  use_rerank?: boolean | null;
+  cases: KnowledgeEvalCaseInput[];
+}
+
+export interface KnowledgeEvalModeSummary {
+  mode: 'hybrid' | 'vector' | 'bm25' | string;
+  label: string;
+  hit_rate_at_k: number;
+  mrr_at_k: number;
+  hit_count: number;
+  total_cases: number;
+}
+
+export interface KnowledgeEvalCaseResult {
+  query: string;
+  expected_summary: string;
+  hit: boolean;
+  first_hit_rank: number | null;
+  reciprocal_rank: number;
+  vector_rank: number | null;
+  bm25_rank: number | null;
+  matched_chunk_id: string | null;
+  matched_doc_title: string | null;
+  top_hit_title: string | null;
+  top_hit_chunk_id: string | null;
+  top_hit_snippet: string;
+  elapsed_ms: number;
+}
+
+export interface KnowledgeEvalResponse {
+  kb_id: string | null;
+  top_k: number;
+  include_indexed: boolean;
+  use_rerank: boolean;
+  embedding_model: string;
+  embedding_dims: number;
+  reranker_model?: string;
+  backend: string;
+  total_cases: number;
+  hit_count: number;
+  hit_rate_at_k: number;
+  mrr_at_k: number;
+  avg_latency_ms: number;
+  elapsed_ms: number;
+  mode_comparison: KnowledgeEvalModeSummary[];
+  cases: KnowledgeEvalCaseResult[];
+}
+
+export interface KnowledgeEvalPresetResponse {
+  kb_id: string | null;
+  available_doc_titles?: string[];
+  cases: KnowledgeEvalCaseInput[];
 }
 
 export interface CitationItemDTO {

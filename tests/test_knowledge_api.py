@@ -605,3 +605,184 @@ async def test_update_knowledge_base_rbac_tenant_and_duplicate(
         assert body["name"] == "弹性公网IP手册"
         assert body["description"] == "阿里云 EIP 用户指南"
     await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_knowledge_evaluate_hit_rate_mrr_and_presets(
+    jwt_settings: Settings,
+    sign_token: Callable[..., str],
+    tmp_path: Path,
+) -> None:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'eval_kb.db').as_posix()}"
+    settings = jwt_settings.model_copy(
+        update={"database_url": db_url, "checkpoint_backend": "sqlite"}
+    )
+    db = create_domain_db_resources(settings)
+    await db.create_tables_for_tests()
+    kb_svc = KnowledgeService(
+        db,
+        rag_config=_make_rag_cfg(tmp_path / "eval_qdrant"),
+        embedder=_StubEmbedder(model="stub-embed-v1", dims=32),
+        upload_root=tmp_path / "eval_uploads",
+    )
+    app = create_app(settings, knowledge_service=kb_svc, auto_create_tables=True)
+    admin_a = {"Authorization": f"Bearer {sign_token(sub='adm', tenant_id='tenant-a', tenant_roles=['admin'])}"}
+    guest_a = {"Authorization": f"Bearer {sign_token(sub='gst', tenant_id='tenant-a', tenant_roles=['guest'])}"}
+    admin_b = {"Authorization": f"Bearer {sign_token(sub='adm_b', tenant_id='tenant-b', tenant_roles=['admin'])}"}
+
+    doc_md = (
+        "# 1. 什么是弹性公网IP\n\n"
+        "弹性公网 IP（EIP）是可以独立购买和持有的公网 IP 地址资源，支持动态绑定至 ECS 实例。\n\n"
+        "## 2. 净成交 GMV 统计口径规范\n\n"
+        "净成交 GMV 等于已支付订单总额减去取消订单金额、刷单测试单金额与当日退款金额。\n\n"
+        "## 3. 异常退款复核分级规则\n\n"
+        "单笔退款金额大于 5000 元须经运营主管与财务双人复核审批后放行。\n"
+    ).encode()
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        kb = (
+            await client.post("/api/v1/knowledge/bases", headers=admin_a, json={"name": "评测样例库"})
+        ).json()
+        kb_id = kb["kb_id"]
+        doc = (
+            await client.post(
+                f"/api/v1/knowledge/bases/{kb_id}/documents",
+                headers=admin_a,
+                files={"file": ("ops_guide.md", doc_md, "text/markdown")},
+                data={"title": "运营与云手册"},
+            )
+        ).json()
+        pub = await client.post(
+            f"/api/v1/knowledge/documents/{doc['doc_id']}/publish", headers=admin_a
+        )
+        assert pub.status_code == 200
+
+        # 推荐评测集自动从已发布文档抽取（同租户 guest 可读，跨租户 tenant-b 不可见）
+        presets = await client.get("/api/v1/knowledge/eval-presets", headers=guest_a)
+        assert presets.status_code == 200
+        assert len(presets.json()["cases"]) >= 1
+        assert "运营与云手册" in presets.json()["available_doc_titles"]
+        cross_presets = await client.get("/api/v1/knowledge/eval-presets", headers=admin_b)
+        assert cross_presets.status_code == 200 and cross_presets.json()["cases"] == []
+
+        # 执行 Hit@5 & MRR@5 评测（含忽略空格差异匹配：公网IP 匹配 弹性公网 IP，及未命中题）
+        eval_resp = await client.post(
+            "/api/v1/knowledge/evaluate",
+            headers=guest_a,
+            json={
+                "kb_id": kb_id,
+                "top_k": 5,
+                "cases": [
+                    {
+                        "query": "什么是弹性公网IP？",
+                        "expected_doc_title": "运营与云手册",
+                        "expected_keywords": ["公网IP", "独立购买"],
+                    },
+                    {
+                        "query": "净成交 GMV 怎么计算？",
+                        "expected_doc_title": "运营与云手册",
+                        "expected_keywords": ["净成交GMV", "退款金额"],
+                    },
+                    {
+                        "query": "完全不存在的量子纠缠协议",
+                        "expected_keywords": ["量子纠缠不存在关键词XYZ"],
+                    },
+                ],
+            },
+        )
+        assert eval_resp.status_code == 200
+        data = eval_resp.json()
+        assert data["total_cases"] == 3
+        assert data["hit_count"] == 2
+        assert data["hit_rate_at_k"] == round(2 / 3, 4)
+        assert 0.0 < data["mrr_at_k"] <= round(2 / 3, 4)
+        assert len(data["mode_comparison"]) == 3
+        assert {m["mode"] for m in data["mode_comparison"]} == {"hybrid", "vector", "bm25"}
+        assert data["cases"][0]["hit"] is True and data["cases"][0]["first_hit_rank"] is not None
+        assert data["cases"][2]["hit"] is False and data["cases"][2]["reciprocal_rank"] == 0.0
+
+        # 非 admin 禁止 include_indexed=true；跨租户访问 kb_id 返回 404
+        assert (
+            await client.post(
+                "/api/v1/knowledge/evaluate",
+                headers=guest_a,
+                json={
+                    "kb_id": kb_id,
+                    "include_indexed": True,
+                    "cases": [{"query": "弹性公网IP", "expected_keywords": ["EIP"]}],
+                },
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/api/v1/knowledge/evaluate",
+                headers=admin_b,
+                json={
+                    "kb_id": kb_id,
+                    "cases": [{"query": "弹性公网IP", "expected_keywords": ["EIP"]}],
+                },
+            )
+        ).status_code == 404
+    await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_toc_chunk_demotion_and_openai_compatible_reranker() -> None:
+    from domain.knowledge.service import _is_toc_like_chunk
+    from extensions.rag.engines import OpenAICompatibleReranker
+    from extensions.rag.models import RetrievalHit
+
+    toc_chunk = (
+        "## 目录\n\n"
+        "|1.登录EIP管理控制台|05|\n"
+        "|---|---|\n"
+        "|2.快速入门|06|\n"
+        "|2.1.入门概述|06|\n"
+        "|2.2.申请EIP|06|\n"
+    )
+    prose_chunk = "# 1.登录EIP管理控制台\n\n操作步骤：1. 打开 Chrome 浏览器输入访问地址并登录。"
+    assert _is_toc_like_chunk(toc_chunk) is True
+    assert _is_toc_like_chunk(prose_chunk) is False
+
+    reranker = OpenAICompatibleReranker(
+        base_url="https://api.siliconflow.cn/v1/embeddings",
+        model="BAAI/bge-reranker-v2-m3",
+        api_key="test-key",
+    )
+    assert reranker._endpoint == "https://api.siliconflow.cn/v1/rerank"
+    assert reranker.model_name == "BAAI/bge-reranker-v2-m3"
+
+    hits = [
+        RetrievalHit(
+            doc_id="d1",
+            chunk_id="c_toc",
+            title="用户指南",
+            snippet=toc_chunk,
+            score=0.032,
+            tenant_id="tenant-a",
+        ),
+        RetrievalHit(
+            doc_id="d1",
+            chunk_id="c_prose",
+            title="用户指南",
+            snippet=prose_chunk,
+            score=0.028,
+            tenant_id="tenant-a",
+        ),
+    ]
+    reordered = reranker._apply_results(
+        hits,
+        {
+            "results": [
+                {"index": 0, "relevance_score": 0.42},
+                {"index": 1, "relevance_score": 0.99},
+            ]
+        },
+        top_k=2,
+    )
+    assert [h.chunk_id for h in reordered] == ["c_prose", "c_toc"]
+    assert reordered[0].rerank_score == 0.99
+    await reranker.aclose()

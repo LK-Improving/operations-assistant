@@ -20,6 +20,9 @@ import type {
   KnowledgeBase,
   KnowledgeChunksResponse,
   KnowledgeDocument,
+  KnowledgeEvalPresetResponse,
+  KnowledgeEvalRequest,
+  KnowledgeEvalResponse,
   KnowledgeSearchRequest,
   KnowledgeSearchResponse,
   KnowledgeStatsResponse,
@@ -764,6 +767,35 @@ export async function searchKnowledge(
   });
   if (!response.ok) throw await parseStructuredApiError(response);
   return (await response.json()) as KnowledgeSearchResponse;
+}
+
+export async function fetchKnowledgeEvalPresets(
+  options: ApiClientOptions,
+  params?: { kbId?: string; limit?: number },
+): Promise<KnowledgeEvalPresetResponse> {
+  const qs = new URLSearchParams();
+  if (params?.kbId) qs.set('kb_id', params.kbId);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const response = await fetch(resolveUrl(options.apiBase, `/api/v1/knowledge/eval-presets${suffix}`), {
+    method: 'GET',
+    headers: authHeaders(options.token),
+  });
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as KnowledgeEvalPresetResponse;
+}
+
+export async function evaluateKnowledgeRetrieval(
+  options: ApiClientOptions,
+  payload: KnowledgeEvalRequest,
+): Promise<KnowledgeEvalResponse> {
+  const response = await fetch(resolveUrl(options.apiBase, '/api/v1/knowledge/evaluate'), {
+    method: 'POST',
+    headers: authHeaders(options.token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as KnowledgeEvalResponse;
 }
 
 export async function fetchKnowledgeStats(

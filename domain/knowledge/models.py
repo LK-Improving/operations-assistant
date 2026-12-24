@@ -287,6 +287,7 @@ class KnowledgeSearchResponseDTO(BaseModel):
     include_indexed: bool = False
     embedding_model: str = ""
     embedding_dims: int = 0
+    reranker_model: str = ""
     backend: str = ""
     top_k_applied: int = 5
     bm25_candidates: int = 0
@@ -307,3 +308,71 @@ class KnowledgeStatsDTO(BaseModel):
     disabled: int = 0
     failed: int = 0
     by_status: dict[str, int] = Field(default_factory=dict)
+
+
+class KnowledgeEvalCaseInputDTO(BaseModel):
+    """单条检索评测用例（至少提供一项期望命中判定条件）。"""
+
+    query: str = Field(..., min_length=1, max_length=1000)
+    expected_doc_id: str | None = Field(default=None, max_length=64)
+    expected_doc_title: str | None = Field(default=None, max_length=255)
+    expected_chunk_id: str | None = Field(default=None, max_length=64)
+    expected_keywords: list[str] = Field(default_factory=list, max_length=10)
+
+
+class KnowledgeEvalModeSummaryDTO(BaseModel):
+    """单一检索模式（混合 / 纯向量 / 纯 BM25）的聚合指标。"""
+
+    mode: str
+    label: str
+    hit_rate_at_k: float = 0.0
+    mrr_at_k: float = 0.0
+    hit_count: int = 0
+    total_cases: int = 0
+
+
+class KnowledgeEvalCaseResultDTO(BaseModel):
+    """单条评测用例的真实命中排名与倒数排名明细。"""
+
+    query: str
+    expected_summary: str
+    hit: bool = False
+    first_hit_rank: int | None = None
+    reciprocal_rank: float = 0.0
+    vector_rank: int | None = None
+    bm25_rank: int | None = None
+    matched_chunk_id: str | None = None
+    matched_doc_title: str | None = None
+    top_hit_title: str | None = None
+    top_hit_chunk_id: str | None = None
+    top_hit_snippet: str = ""
+    elapsed_ms: float = 0.0
+
+
+class KnowledgeEvalResponseDTO(BaseModel):
+    """批量检索评测聚合响应（含 Hit@K、MRR@K、三路模式对比及逐题明细）。"""
+
+    kb_id: str | None = None
+    top_k: int = 5
+    include_indexed: bool = False
+    use_rerank: bool = False
+    embedding_model: str = ""
+    embedding_dims: int = 0
+    reranker_model: str = ""
+    backend: str = ""
+    total_cases: int = 0
+    hit_count: int = 0
+    hit_rate_at_k: float = 0.0
+    mrr_at_k: float = 0.0
+    avg_latency_ms: float = 0.0
+    elapsed_ms: float = 0.0
+    mode_comparison: list[KnowledgeEvalModeSummaryDTO] = Field(default_factory=list)
+    cases: list[KnowledgeEvalCaseResultDTO] = Field(default_factory=list)
+
+
+class KnowledgeEvalPresetResponseDTO(BaseModel):
+    """基于当前可见已发布知识库自动生成的推荐评测集。"""
+
+    kb_id: str | None = None
+    available_doc_titles: list[str] = Field(default_factory=list)
+    cases: list[KnowledgeEvalCaseInputDTO] = Field(default_factory=list)

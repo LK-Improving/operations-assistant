@@ -31,6 +31,11 @@ from domain.knowledge.models import (
     KnowledgeChunkORM,
     KnowledgeDocumentDTO,
     KnowledgeDocumentORM,
+    KnowledgeEvalCaseInputDTO,
+    KnowledgeEvalCaseResultDTO,
+    KnowledgeEvalModeSummaryDTO,
+    KnowledgeEvalPresetResponseDTO,
+    KnowledgeEvalResponseDTO,
     KnowledgeSearchHitDTO,
     KnowledgeSearchResponseDTO,
     KnowledgeStatsDTO,
@@ -53,6 +58,36 @@ _SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s'\"]+|/(?:app|Users|home|var|tmp|etc)/[^\s'\"]+)")
+_TOC_HEADING_RE = re.compile(
+    r"^\s*#{1,6}\s*(?:目\s*录|contents|table\s+of\s+contents)\s*$",
+    re.IGNORECASE,
+)
+_TOC_TABLE_ROW_RE = re.compile(r"^\s*\|[^|]+\|\s*\d{1,4}\s*\|\s*$")
+_TOC_DOT_LEADER_RE = re.compile(r"^.+[.\u2026·…]{3,}\s*\d{1,4}\s*$")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _compact_text(text: str) -> str:
+    """小写化并去除空白，使 '公网IP' 与 '公网 IP' 等中英空格差异等价匹配。"""
+    return _WHITESPACE_RE.sub("", (text or "").lower())
+
+
+def _is_toc_like_chunk(content: str) -> bool:
+    """识别纯目录页切片（如 `## 目录` + 章节页码表），避免污染正文检索 Top-1。"""
+    lines = [ln.strip() for ln in (content or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if _TOC_HEADING_RE.match(lines[0]):
+        return True
+    data_lines = [ln for ln in lines if not set(ln) <= {"|", "-", ":", " "}]
+    if len(data_lines) < 4:
+        return False
+    toc_rows = sum(
+        1
+        for ln in data_lines
+        if _TOC_TABLE_ROW_RE.match(ln) or _TOC_DOT_LEADER_RE.match(ln)
+    )
+    return toc_rows >= 4 and (toc_rows / len(data_lines)) >= 0.5
 
 
 class KnowledgeError(RuntimeError):
@@ -388,19 +423,24 @@ class KnowledgeService:
                     or engines.InMemoryVectorRetriever(embedder=self._embedder)
                 )
 
-            # 3. 线程安全 BM25（生效视图仅装载 published 切片）
+            # 3. 线程安全 BM25（生效视图仅装载 published 切片）与精排器（始终就绪，支持请求级开关）
             self._active_bm25 = self._injected_sparse or engines.PurePythonBM25Retriever()
             self._reranker = self._injected_reranker
-            if self._reranker is None and config.rerank_enabled:
-                self._reranker = engines.LexicalOverlapReranker()
+            if self._reranker is None:
+                if config.rerank_provider == "openai_compatible" and config.rerank_model:
+                    self._reranker = engines.OpenAICompatibleReranker.from_config(config)
+                else:
+                    self._reranker = engines.LexicalOverlapReranker()
 
             warmed = await self.warmup_bm25()
             self._started = True
             logger.info(
-                "KnowledgeService 启动完成（backend=%s, model=%s, dims=%d, active=%s, staging=%s, bm25_warmed=%d）",
+                "KnowledgeService 启动完成（backend=%s, model=%s, dims=%d, rerank=%s(%s), active=%s, staging=%s, bm25_warmed=%d）",
                 config.backend,
                 self._embedder.model_name,
                 self._embedder.dims,
+                config.rerank_enabled,
+                getattr(self._reranker, "model_name", ""),
                 config.qdrant_collection,
                 config.resolved_staging_collection,
                 warmed,
@@ -409,6 +449,8 @@ class KnowledgeService:
     async def shutdown(self) -> None:
         if self._embedder is not None and hasattr(self._embedder, "aclose"):
             await self._embedder.aclose()
+        if self._reranker is not None and hasattr(self._reranker, "aclose"):
+            await self._reranker.aclose()
         if self._shared_qdrant_client is not None and hasattr(self._shared_qdrant_client, "close"):
             self._shared_qdrant_client.close()
             self._shared_qdrant_client = None
@@ -1420,7 +1462,23 @@ class KnowledgeService:
     # ========================================================================
     # 混合检索（调试接口 + Agent 专用只读 published 入口）
     # ========================================================================
-    async def _run_hybrid_search(
+    def _format_retrieval_error(self, exc: Exception) -> str:
+        raw_msg = sanitize_error_message(exc)
+        cause = getattr(exc, "__cause__", None)
+        cause_text = f"{type(cause).__name__} {cause}" if cause is not None else ""
+        combined = f"{type(exc).__name__} {raw_msg} {cause_text}".lower()
+        base_url = str(getattr(self._embedder, "_base_url", "") or "").strip()
+        if base_url and any(
+            tok in combined
+            for tok in ("connection error", "connecterror", "all connection attempts failed", "connection refused")
+        ):
+            return (
+                f"检索服务调用失败：无法连接 Embedding 服务（{base_url}），"
+                "请确认本地 Ollama 或向量模型服务已启动。"
+            )
+        return f"检索服务调用失败：{raw_msg}"
+
+    async def _run_search_channels(
         self,
         ctx: RuntimeContext,
         *,
@@ -1429,14 +1487,22 @@ class KnowledgeService:
         kb_id: str | None = None,
         include_indexed: bool = False,
         use_rerank: bool | None = None,
-    ) -> tuple[list[KnowledgeSearchHitDTO], int, int, float]:
+        include_single_channels: bool = False,
+    ) -> tuple[
+        list[KnowledgeSearchHitDTO],
+        list[KnowledgeSearchHitDTO],
+        list[KnowledgeSearchHitDTO],
+        int,
+        int,
+        float,
+    ]:
         mods = self._load_rag_modules()
         config = self._resolve_config()
         start = time.perf_counter()
 
         cleaned_query = query.strip()
         if not cleaned_query:
-            return [], 0, 0, 0.0
+            return [], [], [], 0, 0, 0.0
 
         candidate_k = max(top_k * 3, 12)
         query_vector = await self._embedder.aembed_query(cleaned_query)
@@ -1515,18 +1581,78 @@ class KnowledgeService:
             if h.tenant_id == ctx.tenant_id and ctx.has_any_role(h.allowed_roles)
         ]
 
+        # 除非查询显式询问「目录」，否则对纯目录页切片执行温和降权，防止目录挤占正文 Top-1
+        query_wants_toc = any(
+            tok in cleaned_query.lower() for tok in ("目录", "table of contents", "contents")
+        )
+        if not query_wants_toc and safe_fused:
+            non_toc: list[Any] = []
+            toc_demoted: list[Any] = []
+            for h in safe_fused:
+                if _is_toc_like_chunk(h.snippet):
+                    base_score = float(h.fused_score if h.fused_score is not None else h.score)
+                    demoted = base_score * 0.25
+                    toc_demoted.append(
+                        h.model_copy(update={"score": demoted, "fused_score": demoted})
+                    )
+                else:
+                    non_toc.append(h)
+            safe_fused = [*non_toc, *toc_demoted]
+
+        safe_dense = (
+            [
+                h
+                for h in dense_hits
+                if h.tenant_id == ctx.tenant_id and ctx.has_any_role(h.allowed_roles)
+            ]
+            if include_single_channels
+            else []
+        )
+        safe_sparse = (
+            [
+                h
+                for h in sparse_hits
+                if h.tenant_id == ctx.tenant_id and ctx.has_any_role(h.allowed_roles)
+            ]
+            if include_single_channels
+            else []
+        )
+
         should_rerank = (
             self._reranker is not None
             and (config.rerank_enabled if use_rerank is None else bool(use_rerank))
         )
         if should_rerank and self._reranker is not None:
-            ranked = self._reranker.rerank(cleaned_query, safe_fused, top_k=top_k * 2)
+            rerank_pool = safe_fused[: max(config.rerank_candidates, top_k * 2)]
+            try:
+                if hasattr(self._reranker, "arerank"):
+                    ranked = await self._reranker.arerank(
+                        cleaned_query,
+                        rerank_pool,
+                        top_k=max(top_k * 2, top_k),
+                    )
+                else:
+                    ranked = self._reranker.rerank(
+                        cleaned_query,
+                        rerank_pool,
+                        top_k=max(top_k * 2, top_k),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Rerank 调用异常，已回退至 RRF 融合排序: model=%s err=%s",
+                    getattr(self._reranker, "model_name", type(self._reranker).__name__),
+                    sanitize_error_message(exc),
+                )
+                ranked = safe_fused
         else:
             ranked = safe_fused
 
         # 3. DB 状态与元数据双重核验（保证下架/删除文档 0% 漏出）
-        doc_ids = list({h.doc_id for h in ranked})
-        kb_ids = list({str(h.metadata.get("kb_id", "")) for h in ranked if h.metadata.get("kb_id")})
+        all_candidates = [*ranked, *safe_dense, *safe_sparse]
+        doc_ids = list({h.doc_id for h in all_candidates})
+        kb_ids = list(
+            {str(h.metadata.get("kb_id", "")) for h in all_candidates if h.metadata.get("kb_id")}
+        )
         allowed_statuses = (
             {DocumentStatus.PUBLISHED.value, DocumentStatus.INDEXED.value}
             if include_indexed
@@ -1558,39 +1684,50 @@ class KnowledgeService:
                     kb_name_map = {r.kb_id: r.name for r in kb_rows}
 
         ghost_doc_ids: set[str] = set()
-        final_hits: list[KnowledgeSearchHitDTO] = []
-        for h in ranked:
-            doc_row = doc_map.get(h.doc_id)
-            if doc_row is None:
-                ghost_doc_ids.add(h.doc_id)
-                continue
-            if not ctx.has_any_role(decode_roles(doc_row.allowed_roles_json)):
-                continue
-            final_hits.append(
-                KnowledgeSearchHitDTO(
-                    citation_id=make_citation_id(ctx.tenant_id, h.chunk_id),
-                    doc_id=h.doc_id,
-                    kb_id=doc_row.kb_id,
-                    kb_name=kb_name_map.get(doc_row.kb_id, ""),
-                    chunk_id=h.chunk_id,
-                    chunk_index=int(h.metadata.get("chunk_index", 0) or 0),
-                    doc_title=doc_row.title,
-                    doc_status=doc_row.status,
-                    source=h.source or doc_row.filename,
-                    vector_score=round(h.vector_score, 6) if h.vector_score is not None else None,
-                    bm25_score=round(h.bm25_score, 6) if h.bm25_score is not None else None,
-                    fused_score=round(
-                        h.fused_score if h.fused_score is not None else h.score, 6
-                    ),
-                    rerank_score=round(h.rerank_score, 6) if h.rerank_score is not None else None,
-                    vector_rank=h.vector_rank,
-                    bm25_rank=h.bm25_rank,
-                    content=h.snippet,
-                    metadata=dict(h.metadata),
+
+        def _materialize(items: Sequence[Any]) -> list[KnowledgeSearchHitDTO]:
+            out: list[KnowledgeSearchHitDTO] = []
+            for h in items:
+                doc_row = doc_map.get(h.doc_id)
+                if doc_row is None:
+                    ghost_doc_ids.add(h.doc_id)
+                    continue
+                if not ctx.has_any_role(decode_roles(doc_row.allowed_roles_json)):
+                    continue
+                out.append(
+                    KnowledgeSearchHitDTO(
+                        citation_id=make_citation_id(ctx.tenant_id, h.chunk_id),
+                        doc_id=h.doc_id,
+                        kb_id=doc_row.kb_id,
+                        kb_name=kb_name_map.get(doc_row.kb_id, ""),
+                        chunk_id=h.chunk_id,
+                        chunk_index=int(h.metadata.get("chunk_index", 0) or 0),
+                        doc_title=doc_row.title,
+                        doc_status=doc_row.status,
+                        source=h.source or doc_row.filename,
+                        vector_score=(
+                            round(h.vector_score, 6) if h.vector_score is not None else None
+                        ),
+                        bm25_score=round(h.bm25_score, 6) if h.bm25_score is not None else None,
+                        fused_score=round(
+                            h.fused_score if h.fused_score is not None else h.score, 6
+                        ),
+                        rerank_score=(
+                            round(h.rerank_score, 6) if h.rerank_score is not None else None
+                        ),
+                        vector_rank=h.vector_rank,
+                        bm25_rank=h.bm25_rank,
+                        content=h.snippet,
+                        metadata=dict(h.metadata),
+                    )
                 )
-            )
-            if len(final_hits) >= top_k:
-                break
+                if len(out) >= top_k:
+                    break
+            return out
+
+        final_hybrid = _materialize(ranked)
+        final_vector = _materialize(safe_dense) if include_single_channels else []
+        final_bm25 = _materialize(safe_sparse) if include_single_channels else []
 
         if ghost_doc_ids:
             logger.warning(
@@ -1601,7 +1738,28 @@ class KnowledgeService:
             )
 
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-        return final_hits, len(sparse_hits), len(dense_hits), elapsed_ms
+        return final_hybrid, final_vector, final_bm25, len(sparse_hits), len(dense_hits), elapsed_ms
+
+    async def _run_hybrid_search(
+        self,
+        ctx: RuntimeContext,
+        *,
+        query: str,
+        top_k: int,
+        kb_id: str | None = None,
+        include_indexed: bool = False,
+        use_rerank: bool | None = None,
+    ) -> tuple[list[KnowledgeSearchHitDTO], int, int, float]:
+        hybrid_hits, _, _, bm25_c, vec_c, elapsed_ms = await self._run_search_channels(
+            ctx,
+            query=query,
+            top_k=top_k,
+            kb_id=kb_id,
+            include_indexed=include_indexed,
+            use_rerank=use_rerank,
+            include_single_channels=False,
+        )
+        return hybrid_hits, bm25_c, vec_c, elapsed_ms
 
     async def search_debug(
         self,
@@ -1646,9 +1804,17 @@ class KnowledgeService:
                 raise
             raise KnowledgeError(
                 "EMBEDDING_UNAVAILABLE",
-                f"检索服务调用失败：{sanitize_error_message(exc)}",
+                self._format_retrieval_error(exc),
                 status_code=502,
             ) from exc
+
+        effective_rerank = (
+            self._reranker is not None
+            and (config.rerank_enabled if use_rerank is None else bool(use_rerank))
+        )
+        reranker_model = (
+            str(getattr(self._reranker, "model_name", "")) if effective_rerank else ""
+        )
 
         return KnowledgeSearchResponseDTO(
             query=query.strip(),
@@ -1656,12 +1822,413 @@ class KnowledgeService:
             include_indexed=include_indexed,
             embedding_model=str(self._embedder.model_name),
             embedding_dims=int(self._embedder.dims),
+            reranker_model=reranker_model,
             backend=config.backend,
             top_k_applied=effective_k,
             bm25_candidates=bm25_cands,
             vector_candidates=vec_cands,
             elapsed_ms=elapsed_ms,
             hits=hits,
+        )
+
+    @staticmethod
+    def _hit_matches_case(hit: KnowledgeSearchHitDTO, case: KnowledgeEvalCaseInputDTO) -> bool:
+        if case.expected_chunk_id and hit.chunk_id != case.expected_chunk_id.strip():
+            return False
+        if case.expected_doc_id and hit.doc_id != case.expected_doc_id.strip():
+            return False
+        if case.expected_doc_title:
+            target_title = case.expected_doc_title.strip().lower()
+            target_compact = _compact_text(target_title)
+            if target_title and (
+                target_title not in hit.doc_title.lower()
+                and target_compact not in _compact_text(hit.doc_title)
+            ):
+                return False
+        cleaned_keywords = [kw.strip().lower() for kw in case.expected_keywords if kw.strip()]
+        if cleaned_keywords:
+            haystack = f"{hit.doc_title}\n{hit.content}".lower()
+            haystack_compact = _compact_text(haystack)
+            for kw in cleaned_keywords:
+                if kw not in haystack and _compact_text(kw) not in haystack_compact:
+                    return False
+        return True
+
+    @staticmethod
+    def _first_match_rank(
+        hits: Sequence[KnowledgeSearchHitDTO],
+        case: KnowledgeEvalCaseInputDTO,
+    ) -> tuple[int | None, KnowledgeSearchHitDTO | None]:
+        for idx, hit in enumerate(hits, start=1):
+            if KnowledgeService._hit_matches_case(hit, case):
+                return idx, hit
+        return None, None
+
+    @staticmethod
+    def _format_expected_summary(case: KnowledgeEvalCaseInputDTO) -> str:
+        parts: list[str] = []
+        if case.expected_doc_title and case.expected_doc_title.strip():
+            parts.append(f"文档含「{case.expected_doc_title.strip()}」")
+        if case.expected_doc_id and case.expected_doc_id.strip():
+            parts.append(f"doc={case.expected_doc_id.strip()}")
+        if case.expected_chunk_id and case.expected_chunk_id.strip():
+            parts.append(f"chunk={case.expected_chunk_id.strip()}")
+        kws = [kw.strip() for kw in case.expected_keywords if kw.strip()]
+        if kws:
+            parts.append(f"关键词：{' + '.join(kws)}")
+        return " · ".join(parts) if parts else "未指定"
+
+    async def evaluate_retrieval(
+        self,
+        ctx: RuntimeContext,
+        *,
+        cases: Sequence[KnowledgeEvalCaseInputDTO],
+        kb_id: str | None = None,
+        top_k: int = 5,
+        include_indexed: bool = False,
+        use_rerank: bool | None = None,
+    ) -> KnowledgeEvalResponseDTO:
+        """批量评测知识库检索质量：返回真实 Hit@K（命中率@K）、MRR@K 与三路召回对比。"""
+        self._require_started()
+        if include_indexed:
+            self._require_admin(ctx)
+        if not cases:
+            raise KnowledgeError(
+                "INVALID_EVAL_CASES",
+                "评测用例不能为空，请至少提供 1 条查询与期望命中条件。",
+                status_code=400,
+            )
+        if len(cases) > 30:
+            raise KnowledgeError(
+                "INVALID_EVAL_CASES",
+                "单次评测最多支持 30 条查询用例。",
+                status_code=400,
+            )
+
+        for idx, case in enumerate(cases, start=1):
+            has_criteria = any(
+                [
+                    bool((case.expected_chunk_id or "").strip()),
+                    bool((case.expected_doc_id or "").strip()),
+                    bool((case.expected_doc_title or "").strip()),
+                    any(kw.strip() for kw in case.expected_keywords),
+                ]
+            )
+            if not has_criteria:
+                raise KnowledgeError(
+                    "INVALID_EVAL_CASES",
+                    f"第 {idx} 条评测用例缺少期望命中条件（文档标题 / 关键词 / 文档ID / 切片ID 至少填一项）。",
+                    status_code=400,
+                )
+
+        cleaned_kb = (kb_id or "").strip() or None
+        if cleaned_kb:
+            async with self._db.session_factory() as session:
+                kb = await self._get_kb_orm(
+                    session,
+                    ctx,
+                    cleaned_kb,
+                    for_write=ctx.has_role("admin"),
+                )
+                self._check_embedding_space(
+                    stored_model=kb.embedding_model or None,
+                    stored_dims=kb.embedding_dims,
+                    scope_label=f"知识库 '{kb.name}'",
+                )
+
+        config = self._resolve_config()
+        effective_k = max(1, min(int(top_k), 20))
+        effective_rerank = (
+            config.rerank_enabled if use_rerank is None else bool(use_rerank)
+        )
+        total_start = time.perf_counter()
+
+        case_results: list[KnowledgeEvalCaseResultDTO] = []
+        hybrid_hits_count = 0
+        hybrid_rr_sum = 0.0
+        vector_hits_count = 0
+        vector_rr_sum = 0.0
+        bm25_hits_count = 0
+        bm25_rr_sum = 0.0
+        latency_sum = 0.0
+
+        try:
+            for case in cases:
+                (
+                    hybrid_hits,
+                    vector_hits,
+                    bm25_hits,
+                    _bm25_c,
+                    _vec_c,
+                    case_elapsed_ms,
+                ) = await self._run_search_channels(
+                    ctx,
+                    query=case.query,
+                    top_k=effective_k,
+                    kb_id=cleaned_kb,
+                    include_indexed=include_indexed,
+                    use_rerank=use_rerank,
+                    include_single_channels=True,
+                )
+                latency_sum += case_elapsed_ms
+
+                h_rank, h_matched = self._first_match_rank(hybrid_hits, case)
+                v_rank, _ = self._first_match_rank(vector_hits, case)
+                b_rank, _ = self._first_match_rank(bm25_hits, case)
+
+                h_rr = round(1.0 / h_rank, 4) if h_rank is not None else 0.0
+                if h_rank is not None:
+                    hybrid_hits_count += 1
+                    hybrid_rr_sum += 1.0 / h_rank
+                if v_rank is not None:
+                    vector_hits_count += 1
+                    vector_rr_sum += 1.0 / v_rank
+                if b_rank is not None:
+                    bm25_hits_count += 1
+                    bm25_rr_sum += 1.0 / b_rank
+
+                top_hit = hybrid_hits[0] if hybrid_hits else None
+                top_snippet = ""
+                if top_hit is not None:
+                    compact = " ".join(top_hit.content.split())
+                    top_snippet = compact[:140] + ("..." if len(compact) > 140 else "")
+
+                case_results.append(
+                    KnowledgeEvalCaseResultDTO(
+                        query=case.query.strip(),
+                        expected_summary=self._format_expected_summary(case),
+                        hit=h_rank is not None,
+                        first_hit_rank=h_rank,
+                        reciprocal_rank=h_rr,
+                        vector_rank=v_rank,
+                        bm25_rank=b_rank,
+                        matched_chunk_id=h_matched.chunk_id if h_matched else None,
+                        matched_doc_title=h_matched.doc_title if h_matched else None,
+                        top_hit_title=top_hit.doc_title if top_hit else None,
+                        top_hit_chunk_id=top_hit.chunk_id if top_hit else None,
+                        top_hit_snippet=top_snippet,
+                        elapsed_ms=case_elapsed_ms,
+                    )
+                )
+        except Exception as exc:
+            if isinstance(exc, KnowledgeError):
+                raise
+            raise KnowledgeError(
+                "EMBEDDING_UNAVAILABLE",
+                self._format_retrieval_error(exc),
+                status_code=502,
+            ) from exc
+
+        total = len(case_results)
+        total_elapsed_ms = round((time.perf_counter() - total_start) * 1000, 2)
+        hybrid_hit_rate = round(hybrid_hits_count / total, 4)
+        hybrid_mrr = round(hybrid_rr_sum / total, 4)
+
+        reranker_model = (
+            str(getattr(self._reranker, "model_name", ""))
+            if effective_rerank and self._reranker is not None
+            else ""
+        )
+        hybrid_label = "混合检索 (BM25 + 向量 RRF)"
+        if effective_rerank:
+            hybrid_label += f" + Rerank ({reranker_model})" if reranker_model else " + Rerank"
+
+        mode_comparison = [
+            KnowledgeEvalModeSummaryDTO(
+                mode="hybrid",
+                label=hybrid_label,
+                hit_rate_at_k=hybrid_hit_rate,
+                mrr_at_k=hybrid_mrr,
+                hit_count=hybrid_hits_count,
+                total_cases=total,
+            ),
+            KnowledgeEvalModeSummaryDTO(
+                mode="vector",
+                label="纯语义向量 (Vector)",
+                hit_rate_at_k=round(vector_hits_count / total, 4),
+                mrr_at_k=round(vector_rr_sum / total, 4),
+                hit_count=vector_hits_count,
+                total_cases=total,
+            ),
+            KnowledgeEvalModeSummaryDTO(
+                mode="bm25",
+                label="纯关键词 (BM25)",
+                hit_rate_at_k=round(bm25_hits_count / total, 4),
+                mrr_at_k=round(bm25_rr_sum / total, 4),
+                hit_count=bm25_hits_count,
+                total_cases=total,
+            ),
+        ]
+
+        return KnowledgeEvalResponseDTO(
+            kb_id=cleaned_kb,
+            top_k=effective_k,
+            include_indexed=include_indexed,
+            use_rerank=effective_rerank,
+            embedding_model=str(self._embedder.model_name),
+            embedding_dims=int(self._embedder.dims),
+            reranker_model=reranker_model,
+            backend=config.backend,
+            total_cases=total,
+            hit_count=hybrid_hits_count,
+            hit_rate_at_k=hybrid_hit_rate,
+            mrr_at_k=hybrid_mrr,
+            avg_latency_ms=round(latency_sum / total, 2),
+            elapsed_ms=total_elapsed_ms,
+            mode_comparison=mode_comparison,
+            cases=case_results,
+        )
+
+    async def suggest_eval_presets(
+        self,
+        ctx: RuntimeContext,
+        *,
+        kb_id: str | None = None,
+        limit: int = 8,
+    ) -> KnowledgeEvalPresetResponseDTO:
+        """基于当前租户/角色可见的已发布文档自动生成推荐评测用例（供检索调试页一键体验）。"""
+        self._require_started()
+        cleaned_kb = (kb_id or "").strip() or None
+        safe_limit = max(1, min(int(limit), 20))
+
+        async with self._db.session_factory() as session:
+            if cleaned_kb:
+                await self._get_kb_orm(
+                    session,
+                    ctx,
+                    cleaned_kb,
+                    for_write=ctx.has_role("admin"),
+                )
+            doc_stmt = (
+                select(KnowledgeDocumentORM)
+                .where(
+                    KnowledgeDocumentORM.tenant_id == ctx.tenant_id,
+                    KnowledgeDocumentORM.status == DocumentStatus.PUBLISHED.value,
+                )
+                .order_by(KnowledgeDocumentORM.created_at.desc())
+            )
+            if cleaned_kb:
+                doc_stmt = doc_stmt.where(KnowledgeDocumentORM.kb_id == cleaned_kb)
+            docs = [
+                d
+                for d in (await session.execute(doc_stmt)).scalars().all()
+                if ctx.has_any_role(decode_roles(d.allowed_roles_json))
+            ]
+            if not docs:
+                return KnowledgeEvalPresetResponseDTO(
+                    kb_id=cleaned_kb,
+                    available_doc_titles=[],
+                    cases=[],
+                )
+
+            doc_ids = [d.doc_id for d in docs]
+            doc_title_map = {d.doc_id: d.title for d in docs}
+            available_titles = list(dict.fromkeys(d.title for d in docs if d.title))
+            chunk_rows = (
+                await session.execute(
+                    select(KnowledgeChunkORM)
+                    .where(
+                        KnowledgeChunkORM.tenant_id == ctx.tenant_id,
+                        KnowledgeChunkORM.doc_id.in_(doc_ids),
+                        KnowledgeChunkORM.status == DocumentStatus.PUBLISHED.value,
+                    )
+                    .order_by(KnowledgeChunkORM.doc_id.asc(), KnowledgeChunkORM.chunk_index.asc())
+                )
+            ).scalars().all()
+
+        skip_headings = (
+            "法律声明",
+            "通用约定",
+            "目录",
+            "快速入门",
+            "前提条件",
+            "操作步骤",
+            "相关操作",
+            "功能简介",
+        )
+        heading_re = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
+        section_num_re = re.compile(r"^\d+(?:\.\d+)*\.?\s*")
+        phrase_split_re = re.compile(r"[、，,。；;：:（）()\s/与和及或的]+")
+
+        per_doc_candidates: dict[str, list[KnowledgeEvalCaseInputDTO]] = {}
+        for row in chunk_rows:
+            text = row.content.strip()
+            if len(text) < 40 or _is_toc_like_chunk(text):
+                continue
+            headings = [m.group(1).strip() for m in heading_re.finditer(text)]
+            picked_heading = ""
+            for h in headings:
+                cleaned_h = section_num_re.sub("", h).strip(" ：:*#`")
+                if (
+                    len(cleaned_h) >= 3
+                    and not any(cleaned_h.startswith(skip) for skip in skip_headings)
+                ):
+                    picked_heading = cleaned_h
+                    break
+            if not picked_heading:
+                continue
+
+            # 从标题构建贴近用户提问习惯的自然语言查询
+            if any(picked_heading.startswith(prefix) for prefix in ("什么是", "如何", "怎么", "为什么")):
+                query_text = picked_heading.rstrip("？?") + "？"
+            elif "规范" in picked_heading or "规则" in picked_heading or "定义" in picked_heading:
+                query_text = f"{picked_heading}具体有哪些要求？"
+            elif "SOP" in picked_heading.upper() or "排查" in picked_heading:
+                query_text = f"{picked_heading}的步骤是什么？"
+            elif picked_heading.startswith("事件"):
+                topic = picked_heading.split("：", 1)[-1].strip()
+                query_text = f"近期关于{topic}发生了什么事件，影响哪些渠道？"
+            else:
+                query_text = f"关于「{picked_heading}」的说明或操作步骤是什么？"
+
+            # 按标点与连词自然切分标题短语，避免把中文词截断成碎词
+            keywords: list[str] = []
+            for seg in phrase_split_re.split(picked_heading):
+                cleaned_seg = seg.strip()
+                if len(cleaned_seg) < 2 or cleaned_seg in {
+                    "什么是",
+                    "测试样本",
+                    "管理",
+                    "操作",
+                    "说明",
+                    "事件",
+                    "近期",
+                    "关于",
+                }:
+                    continue
+                if cleaned_seg.startswith("什么是") and len(cleaned_seg) > 3:
+                    cleaned_seg = cleaned_seg[3:]
+                if cleaned_seg not in keywords:
+                    keywords.append(cleaned_seg[:12])
+                if len(keywords) >= 2:
+                    break
+            if not keywords:
+                keywords = [picked_heading[:8]]
+
+            doc_title = doc_title_map.get(row.doc_id, row.title)
+            bucket = per_doc_candidates.setdefault(row.doc_id, [])
+            if any(c.query == query_text for c in bucket):
+                continue
+            bucket.append(
+                KnowledgeEvalCaseInputDTO(
+                    query=query_text,
+                    expected_doc_title=doc_title,
+                    expected_keywords=keywords,
+                )
+            )
+
+        # 按文档轮询均匀抽取，确保多个知识库均有覆盖
+        selected: list[KnowledgeEvalCaseInputDTO] = []
+        doc_queues = [list(per_doc_candidates.get(d.doc_id, [])) for d in docs]
+        while len(selected) < safe_limit and any(doc_queues):
+            for queue in doc_queues:
+                if queue and len(selected) < safe_limit:
+                    selected.append(queue.pop(0))
+
+        return KnowledgeEvalPresetResponseDTO(
+            kb_id=cleaned_kb,
+            available_doc_titles=available_titles,
+            cases=selected,
         )
 
     async def search_published_for_agent(

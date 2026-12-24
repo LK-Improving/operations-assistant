@@ -70,6 +70,12 @@ class RAGConfig(BaseModel):
     bm25_weight: float = Field(default=1.0, ge=0.0)
     vector_weight: float = Field(default=1.0, ge=0.0)
     rerank_enabled: bool = Field(default=False)
+    rerank_provider: Literal["lexical", "openai_compatible"] = Field(default="lexical")
+    rerank_base_url: str = Field(default="")
+    rerank_model: str = Field(default="")
+    rerank_api_key: str = Field(default="")
+    rerank_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
+    rerank_candidates: int = Field(default=16, ge=2, le=50)
     default_top_k: int = Field(default=5, ge=1, le=20)
     hard_max_top_k: int = Field(default=10, ge=1, le=50)
     max_snippet_chars: int = Field(default=500, ge=50, le=4000)
@@ -129,6 +135,21 @@ class RAGConfig(BaseModel):
             emb_provider = "hashing"
         raw_dims = os.getenv("EMBEDDING_DIMS", os.getenv("RAG_EMBEDDING_DIMS", "")).strip()
         emb_dims = int(raw_dims) if raw_dims else (1024 if emb_provider == "openai_compatible" else 128)
+        emb_api_key = os.getenv("EMBEDDING_API_KEY", "").strip()
+        rerank_model = os.getenv("RERANK_MODEL", "").strip()
+        rerank_base_url = os.getenv("RERANK_BASE_URL", "").strip() or (
+            emb_base_url if rerank_model else ""
+        )
+        rerank_api_key = os.getenv("RERANK_API_KEY", "").strip() or (
+            emb_api_key if rerank_model and rerank_base_url == emb_base_url else ""
+        )
+        raw_rerank_provider = os.getenv("RERANK_PROVIDER", "").strip().lower()
+        if raw_rerank_provider == "openai_compatible" or (
+            not raw_rerank_provider and rerank_model
+        ):
+            rerank_provider: Literal["lexical", "openai_compatible"] = "openai_compatible"
+        else:
+            rerank_provider = "lexical"
         return cls(
             backend=backend,
             qdrant_url=qdrant_url.strip(),
@@ -140,12 +161,18 @@ class RAGConfig(BaseModel):
             embedding_provider=emb_provider,
             embedding_base_url=emb_base_url,
             embedding_model=emb_model,
-            embedding_api_key=os.getenv("EMBEDDING_API_KEY", "").strip(),
+            embedding_api_key=emb_api_key,
             embedding_dims=emb_dims,
             embedding_query_instruction=os.getenv("EMBEDDING_QUERY_INSTRUCTION", "").strip(),
             embedding_batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "16")),
             embedding_timeout_seconds=float(os.getenv("EMBEDDING_TIMEOUT_SECONDS", "60.0")),
             rerank_enabled=rerank_enabled,
+            rerank_provider=rerank_provider,
+            rerank_base_url=rerank_base_url,
+            rerank_model=rerank_model,
+            rerank_api_key=rerank_api_key,
+            rerank_timeout_seconds=float(os.getenv("RERANK_TIMEOUT_SECONDS", "30.0")),
+            rerank_candidates=int(os.getenv("RERANK_CANDIDATES", "16")),
             default_top_k=int(os.getenv("RAG_DEFAULT_TOP_K", "5")),
             hard_max_top_k=int(os.getenv("RAG_HARD_MAX_TOP_K", "10")),
             max_snippet_chars=int(os.getenv("RAG_MAX_SNIPPET_CHARS", "500")),

@@ -168,6 +168,8 @@
 | `POST` | `/api/v1/knowledge/documents/{doc_id}/retry` | `admin` | 失败重试（`failed` → `parsing` → `indexed`），`index_version+1` |
 | `DELETE` | `/api/v1/knowledge/documents/{doc_id}` | `admin` | 删除 DB + 双 Qdrant + BM25 + 本地原文件（`parsing` 中返回 `409 DOCUMENT_BUSY`） |
 | `POST` | `/api/v1/knowledge/search` | 全部租户角色（`include_indexed=true` 仅 `admin`） | 混合检索调试：返回 `vector_score`、`bm25_score`、`fused_score`、`rerank_score`、`citation_id`（`S<10hex>`）、`doc_status` 及切片原文 |
+| `GET` | `/api/v1/knowledge/eval-presets` | 全部租户角色 | 按当前租户/角色可见的已发布知识库自动推荐评测用例（`kb_id?`, `limit=8`） |
+| `POST` | `/api/v1/knowledge/evaluate` | 全部租户角色（`include_indexed=true` 仅 `admin`） | 批量检索质量评测：返回真实 `hit_rate_at_k`（命中率@K）、`mrr_at_k`（MRR@K）、三路召回对比（混合 RRF / 纯向量 / 纯 BM25）及逐题命中排名明细 |
 | `GET` | `/api/v1/knowledge/stats` | 全部租户角色 | 按 `tenant_id` 汇总文档状态计数；非 `admin` 仅返回 `published` 计数（`scope: "published_only"`），`admin` 返回全量状态计数（`scope: "all"`） |
 
 ---

@@ -9,6 +9,9 @@ from pydantic import BaseModel, Field
 from domain.knowledge.models import (
     KnowledgeBaseDTO,
     KnowledgeDocumentDTO,
+    KnowledgeEvalCaseInputDTO,
+    KnowledgeEvalPresetResponseDTO,
+    KnowledgeEvalResponseDTO,
     KnowledgeSearchResponseDTO,
     KnowledgeStatsDTO,
 )
@@ -37,6 +40,14 @@ class KnowledgeSearchRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     include_indexed: bool = False
     use_rerank: bool | None = None
+
+
+class KnowledgeEvaluateRequest(BaseModel):
+    kb_id: str | None = None
+    top_k: int = Field(default=5, ge=1, le=20)
+    include_indexed: bool = False
+    use_rerank: bool | None = None
+    cases: list[KnowledgeEvalCaseInputDTO] = Field(..., min_length=1, max_length=30)
 
 
 def _require_service(container: ContainerDep) -> KnowledgeService:
@@ -340,6 +351,40 @@ async def search_knowledge(
         return await svc.search_debug(
             ctx,
             query=body.query,
+            kb_id=body.kb_id,
+            top_k=body.top_k,
+            include_indexed=body.include_indexed,
+            use_rerank=body.use_rerank,
+        )
+    except KnowledgeError as exc:
+        raise _raise_http(exc) from exc
+
+
+@router.get("/eval-presets", response_model=KnowledgeEvalPresetResponseDTO)
+async def get_knowledge_eval_presets(
+    container: ContainerDep,
+    ctx: RuntimeContextDep,
+    kb_id: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=20)] = 8,
+) -> KnowledgeEvalPresetResponseDTO:
+    svc = _require_service(container)
+    try:
+        return await svc.suggest_eval_presets(ctx, kb_id=kb_id, limit=limit)
+    except KnowledgeError as exc:
+        raise _raise_http(exc) from exc
+
+
+@router.post("/evaluate", response_model=KnowledgeEvalResponseDTO)
+async def evaluate_knowledge_retrieval(
+    body: KnowledgeEvaluateRequest,
+    container: ContainerDep,
+    ctx: RuntimeContextDep,
+) -> KnowledgeEvalResponseDTO:
+    svc = _require_service(container)
+    try:
+        return await svc.evaluate_retrieval(
+            ctx,
+            cases=body.cases,
             kb_id=body.kb_id,
             top_k=body.top_k,
             include_indexed=body.include_indexed,

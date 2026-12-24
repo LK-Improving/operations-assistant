@@ -117,7 +117,12 @@ class BaseDenseRetriever(ABC):
 
 
 class BaseReranker(ABC):
-    """可选精排器抽象（支持替换为 BGE-Reranker / Cohere / Jina API）。"""
+    """可选精排器抽象（支持替换为 BGE-Reranker / SiliconFlow / Cohere / Jina API）。"""
+
+    @property
+    def model_name(self) -> str:
+        """返回精排模型标识。"""
+        return type(self).__name__
 
     @abstractmethod
     def rerank(
@@ -128,6 +133,22 @@ class BaseReranker(ABC):
         top_k: int,
     ) -> list[RetrievalHit]:
         """对 RRF 融合后的候选集进行二次精排。"""
+
+    async def arerank(
+        self,
+        query: str,
+        hits: Sequence[RetrievalHit],
+        *,
+        top_k: int,
+    ) -> list[RetrievalHit]:
+        """异步二次精排入口（避免阻塞 FastAPI 事件循环）。"""
+        return await asyncio.to_thread(self.rerank, query, hits, top_k=top_k)
+
+    def close(self) -> None:  # noqa: B027
+        """释放同步连接（默认无操作）。"""
+
+    async def aclose(self) -> None:  # noqa: B027
+        """释放异步连接（默认无操作）。"""
 
 
 # ============================================================================
@@ -219,6 +240,8 @@ class OpenAICompatibleEmbeddingProvider(BaseEmbeddingProvider):
         max_retries: int = 2,
     ) -> None:
         cleaned_url = base_url.strip().rstrip("/")
+        if cleaned_url.lower().endswith("/embeddings"):
+            cleaned_url = cleaned_url[: -len("/embeddings")].rstrip("/")
         cleaned_model = model.strip()
         if not cleaned_url or not cleaned_model:
             raise EmbeddingConfigError(
@@ -276,23 +299,37 @@ class OpenAICompatibleEmbeddingProvider(BaseEmbeddingProvider):
     def _get_sync_client(self) -> Any:
         if self._sync_client is None:
             openai_mod = importlib.import_module("openai")
-            self._sync_client = openai_mod.OpenAI(
-                base_url=self._base_url,
-                api_key=self._api_key,
-                timeout=self._timeout,
-                max_retries=self._max_retries,
-            )
+            kwargs: dict[str, Any] = {
+                "base_url": self._base_url,
+                "api_key": self._api_key,
+                "timeout": self._timeout,
+                "max_retries": self._max_retries,
+            }
+            if _is_loopback_base_url(self._base_url):
+                httpx_mod = importlib.import_module("httpx")
+                kwargs["http_client"] = httpx_mod.Client(
+                    trust_env=False,
+                    timeout=self._timeout,
+                )
+            self._sync_client = openai_mod.OpenAI(**kwargs)
         return self._sync_client
 
     def _get_async_client(self) -> Any:
         if self._async_client is None:
             openai_mod = importlib.import_module("openai")
-            self._async_client = openai_mod.AsyncOpenAI(
-                base_url=self._base_url,
-                api_key=self._api_key,
-                timeout=self._timeout,
-                max_retries=self._max_retries,
-            )
+            kwargs: dict[str, Any] = {
+                "base_url": self._base_url,
+                "api_key": self._api_key,
+                "timeout": self._timeout,
+                "max_retries": self._max_retries,
+            }
+            if _is_loopback_base_url(self._base_url):
+                httpx_mod = importlib.import_module("httpx")
+                kwargs["http_client"] = httpx_mod.AsyncClient(
+                    trust_env=False,
+                    timeout=self._timeout,
+                )
+            self._async_client = openai_mod.AsyncOpenAI(**kwargs)
         return self._async_client
 
     def _parse_response(self, response: Any, expected_count: int) -> list[list[float]]:
@@ -601,6 +638,10 @@ class InMemoryVectorRetriever(BaseDenseRetriever):
 class LexicalOverlapReranker(BaseReranker):
     """零依赖轻量精排器：结合精确短语命中、标题匹配、词项覆盖率与 RRF 基础分重排。"""
 
+    @property
+    def model_name(self) -> str:
+        return "lexical-overlap"
+
     def rerank(
         self,
         query: str,
@@ -633,6 +674,177 @@ class LexicalOverlapReranker(BaseReranker):
 
         reranked.sort(key=lambda h: h.score, reverse=True)
         return reranked[: max(0, top_k)]
+
+
+class OpenAICompatibleReranker(BaseReranker):
+    """标准 `/rerank` HTTP 精排适配器（兼容硅基流动 / Jina / Cohere 协议，如 BAAI/bge-reranker-v2-m3）。"""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        timeout_seconds: float = 30.0,
+        max_candidates: int = 16,
+    ) -> None:
+        cleaned = base_url.strip().rstrip("/")
+        for suffix in ("/rerank", "/embeddings"):
+            if cleaned.lower().endswith(suffix):
+                cleaned = cleaned[: -len(suffix)].rstrip("/")
+        cleaned_model = model.strip()
+        if not cleaned or not cleaned_model:
+            raise ValueError("启用云端/本地 Rerank API 需要配置 RERANK_BASE_URL 与 RERANK_MODEL。")
+        resolved_key = api_key.strip()
+        if not resolved_key and not _is_loopback_base_url(cleaned):
+            raise ValueError("访问非本机 Rerank API 必须配置 RERANK_API_KEY（或复用 EMBEDDING_API_KEY）。")
+
+        self._endpoint = f"{cleaned}/rerank"
+        self._base_url = cleaned
+        self._model = cleaned_model
+        self._api_key = resolved_key
+        self._timeout = float(timeout_seconds)
+        self._max_candidates = max(2, int(max_candidates))
+        self._sync_client: Any = None
+        self._async_client: Any = None
+
+    @classmethod
+    def from_config(cls, config: RAGConfig) -> OpenAICompatibleReranker:
+        return cls(
+            base_url=config.rerank_base_url,
+            model=config.rerank_model,
+            api_key=config.rerank_api_key,
+            timeout_seconds=config.rerank_timeout_seconds,
+            max_candidates=config.rerank_candidates,
+        )
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _build_payload(
+        self,
+        query: str,
+        candidates: Sequence[RetrievalHit],
+    ) -> dict[str, Any]:
+        docs = [
+            f"{h.title}\n{h.snippet}".strip() if h.title else h.snippet
+            for h in candidates
+        ]
+        return {
+            "model": self._model,
+            "query": query.strip(),
+            "documents": docs,
+            "top_n": len(docs),
+            "return_documents": False,
+        }
+
+    @staticmethod
+    def _apply_results(
+        candidates: Sequence[RetrievalHit],
+        raw_json: dict[str, Any],
+        *,
+        top_k: int,
+    ) -> list[RetrievalHit]:
+        results = raw_json.get("results")
+        if not isinstance(results, list):
+            raise RuntimeError("Rerank 响应缺少 results 列表。")
+        scored_hits: list[RetrievalHit] = []
+        seen_indices: set[int] = set()
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            idx = item.get("index")
+            rel = item.get("relevance_score")
+            if not isinstance(idx, int) or idx < 0 or idx >= len(candidates) or idx in seen_indices:
+                continue
+            if not isinstance(rel, (int, float)) or not math.isfinite(float(rel)):
+                continue
+            seen_indices.add(idx)
+            score_val = float(rel)
+            scored_hits.append(
+                candidates[idx].model_copy(
+                    update={
+                        "score": score_val,
+                        "rerank_score": score_val,
+                    }
+                )
+            )
+        scored_hits.sort(key=lambda h: float(h.rerank_score or 0.0), reverse=True)
+        return scored_hits[: max(0, top_k)]
+
+    def _get_sync_client(self) -> Any:
+        if self._sync_client is None:
+            httpx_mod = importlib.import_module("httpx")
+            self._sync_client = httpx_mod.Client(
+                timeout=self._timeout,
+                trust_env=not _is_loopback_base_url(self._base_url),
+            )
+        return self._sync_client
+
+    def _get_async_client(self) -> Any:
+        if self._async_client is None:
+            httpx_mod = importlib.import_module("httpx")
+            self._async_client = httpx_mod.AsyncClient(
+                timeout=self._timeout,
+                trust_env=not _is_loopback_base_url(self._base_url),
+            )
+        return self._async_client
+
+    def rerank(
+        self,
+        query: str,
+        hits: Sequence[RetrievalHit],
+        *,
+        top_k: int,
+    ) -> list[RetrievalHit]:
+        if not hits or top_k <= 0:
+            return []
+        candidates = list(hits[: max(self._max_candidates, top_k)])
+        client = self._get_sync_client()
+        resp = client.post(
+            self._endpoint,
+            headers=self._headers(),
+            json=self._build_payload(query, candidates),
+        )
+        resp.raise_for_status()
+        return self._apply_results(candidates, resp.json(), top_k=top_k)
+
+    async def arerank(
+        self,
+        query: str,
+        hits: Sequence[RetrievalHit],
+        *,
+        top_k: int,
+    ) -> list[RetrievalHit]:
+        if not hits or top_k <= 0:
+            return []
+        candidates = list(hits[: max(self._max_candidates, top_k)])
+        client = self._get_async_client()
+        resp = await client.post(
+            self._endpoint,
+            headers=self._headers(),
+            json=self._build_payload(query, candidates),
+        )
+        resp.raise_for_status()
+        return self._apply_results(candidates, resp.json(), top_k=top_k)
+
+    def close(self) -> None:
+        if self._sync_client is not None and hasattr(self._sync_client, "close"):
+            self._sync_client.close()
+            self._sync_client = None
+
+    async def aclose(self) -> None:
+        self.close()
+        if self._async_client is not None and hasattr(self._async_client, "aclose"):
+            await self._async_client.aclose()
+            self._async_client = None
 
 
 # ============================================================================
