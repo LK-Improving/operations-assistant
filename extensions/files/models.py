@@ -49,19 +49,60 @@ class FilesConfig(BaseModel):
     """extensions/files 独立配置（直接从环境变量读取，裁剪目录不污染 config/settings.py）。"""
 
     upload_dir: str = Field(default="data/uploads")
-    max_upload_mb: int = Field(default=20, ge=1, le=500)
+    max_upload_mb: int = Field(default=10, ge=1, le=500)
+    max_attachments_per_turn: int = Field(default=10, ge=1, le=20)
+    max_join_tables: int = Field(default=8, ge=2, le=20)
+    max_xlsx_sheets: int = Field(default=20, ge=1, le=100)
+    max_table_rows: int = Field(default=200_000, ge=1, le=1_000_000)
+    max_table_cols: int = Field(default=100, ge=1, le=1_000)
+    max_zip_entries: int = Field(default=500, ge=10, le=5000)
+    max_zip_uncompressed_bytes: int = Field(default=128 * 1024 * 1024, ge=1024 * 1024)
+    max_zip_compression_ratio: int = Field(default=100, ge=10, le=1000)
+    parse_timeout_seconds: float = Field(default=30.0, ge=0.5, le=120.0)
+    query_timeout_seconds: float = Field(default=5.0, ge=0.1, le=15.0)
+    max_concurrent_queries: int = Field(default=3, ge=1, le=16)
+    concurrency_wait_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+    duckdb_memory_limit: str = Field(default="256MB")
+    duckdb_operator_memory_limit: str = Field(default="128MB")
+    duckdb_threads: int = Field(default=2, ge=1, le=8)
+    duckdb_max_temp_size: str = Field(default="64MB")
     table_max_rows: int = Field(default=50, ge=1, le=500)
     table_hard_max_rows: int = Field(default=200, ge=1, le=1000)
-    cell_max_chars: int = Field(default=500, ge=50, le=5000)
-    max_response_chars: int = Field(default=16000, ge=1000, le=100000)
+    cell_max_chars: int = Field(default=300, ge=50, le=5000)
+    max_response_chars: int = Field(default=12000, ge=1000, le=100000)
+    ttl_hours: int = Field(default=24, ge=1, le=24 * 365)
+    auto_cleanup_on_startup: bool = Field(default=False)
 
     @classmethod
     def from_env(cls) -> FilesConfig:
         return cls(
             upload_dir=os.getenv("FILES_UPLOAD_DIR", "data/uploads"),
-            max_upload_mb=int(os.getenv("FILES_MAX_UPLOAD_MB", "20")),
+            max_upload_mb=int(os.getenv("FILES_MAX_UPLOAD_MB", "10")),
+            max_attachments_per_turn=int(os.getenv("FILES_MAX_ATTACHMENTS_PER_TURN", "10")),
+            max_join_tables=int(os.getenv("FILES_MAX_JOIN_TABLES", "8")),
+            max_xlsx_sheets=int(os.getenv("FILES_MAX_XLSX_SHEETS", "20")),
+            max_table_rows=int(os.getenv("FILES_MAX_TABLE_ROWS", "200000")),
+            max_table_cols=int(os.getenv("FILES_MAX_TABLE_COLS", "100")),
+            max_zip_entries=int(os.getenv("FILES_MAX_ZIP_ENTRIES", "500")),
+            max_zip_uncompressed_bytes=int(os.getenv("FILES_MAX_ZIP_UNCOMPRESSED_MB", "128"))
+            * 1024
+            * 1024,
+            max_zip_compression_ratio=int(os.getenv("FILES_MAX_ZIP_COMPRESSION_RATIO", "100")),
+            parse_timeout_seconds=float(os.getenv("FILES_PARSE_TIMEOUT_SECONDS", "30.0")),
+            query_timeout_seconds=float(os.getenv("FILES_QUERY_TIMEOUT_SECONDS", "5.0")),
+            max_concurrent_queries=int(os.getenv("FILES_MAX_CONCURRENT_QUERIES", "3")),
+            concurrency_wait_seconds=float(os.getenv("FILES_CONCURRENCY_WAIT_SECONDS", "5.0")),
+            duckdb_memory_limit=os.getenv("FILES_DUCKDB_MEMORY_LIMIT", "256MB"),
+            duckdb_operator_memory_limit=os.getenv("FILES_DUCKDB_OPERATOR_MEMORY_LIMIT", "128MB"),
+            duckdb_threads=int(os.getenv("FILES_DUCKDB_THREADS", "2")),
+            duckdb_max_temp_size=os.getenv("FILES_DUCKDB_MAX_TEMP_SIZE", "64MB"),
             table_max_rows=int(os.getenv("FILES_TABLE_MAX_ROWS", "50")),
             table_hard_max_rows=int(os.getenv("FILES_TABLE_HARD_MAX_ROWS", "200")),
+            cell_max_chars=int(os.getenv("FILES_CELL_MAX_CHARS", "300")),
+            max_response_chars=int(os.getenv("FILES_MAX_RESPONSE_CHARS", "12000")),
+            ttl_hours=int(os.getenv("FILES_TTL_HOURS", "24")),
+            auto_cleanup_on_startup=os.getenv("FILES_AUTO_CLEANUP_ON_STARTUP", "false").lower()
+            in {"1", "true", "yes"},
         )
 
     @property

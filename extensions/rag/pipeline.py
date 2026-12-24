@@ -28,19 +28,36 @@ def reciprocal_rank_fusion(
     for rank, hit in enumerate(sparse_hits, start=1):
         cid = hit.chunk_id
         fused_scores[cid] = fused_scores.get(cid, 0.0) + bm25_weight / (rrf_k + rank)
-        merged_hits[cid] = hit.model_copy(update={"bm25_rank": rank})
+        sparse_raw = hit.bm25_score if hit.bm25_score is not None else hit.score
+        merged_hits[cid] = hit.model_copy(
+            update={
+                "bm25_rank": rank,
+                "bm25_score": sparse_raw,
+            }
+        )
 
     for rank, hit in enumerate(dense_hits, start=1):
         cid = hit.chunk_id
         fused_scores[cid] = fused_scores.get(cid, 0.0) + vector_weight / (rrf_k + rank)
+        dense_raw = hit.vector_score if hit.vector_score is not None else hit.score
         if cid in merged_hits:
-            merged_hits[cid] = merged_hits[cid].model_copy(update={"vector_rank": rank})
+            merged_hits[cid] = merged_hits[cid].model_copy(
+                update={
+                    "vector_rank": rank,
+                    "vector_score": dense_raw,
+                }
+            )
         else:
-            merged_hits[cid] = hit.model_copy(update={"vector_rank": rank})
+            merged_hits[cid] = hit.model_copy(
+                update={
+                    "vector_rank": rank,
+                    "vector_score": dense_raw,
+                }
+            )
 
     ordered: list[RetrievalHit] = []
     for cid, score in sorted(fused_scores.items(), key=lambda kv: kv[1], reverse=True):
-        ordered.append(merged_hits[cid].model_copy(update={"score": score}))
+        ordered.append(merged_hits[cid].model_copy(update={"score": score, "fused_score": score}))
     return ordered
 
 

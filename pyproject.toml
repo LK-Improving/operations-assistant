@@ -33,9 +33,11 @@ memory = [
 ]
 files = [
     "duckdb>=1.1.0",
+    "sqlglot>=25.0.0",
     "pypdf>=5.0.0",
     "python-docx>=1.1.2",
     "openpyxl>=3.1.5",
+    "pymupdf4llm>=2.3",
 ]
 postgres = [
     "asyncpg>=0.30.0",
@@ -59,6 +61,9 @@ pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "integration: 依赖真实外部基础设施（PostgreSQL 16 / Qdrant / Embedding API / LLM）的端到端集成测试",
+]
 
 [tool.ruff]
 line-length = 100

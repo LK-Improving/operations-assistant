@@ -13,12 +13,13 @@ from core.engine import GraphEngine
 from core.llm import LLMClient
 from core.observability import Tracer
 from core.prompts import PromptManager
-from server.auth import AuthenticatedIdentity, IdentityProvider
+from server.auth import AuthenticatedIdentity, DevLoginProvider, IdentityProvider
 from server.middleware import (
     BaseSessionCancelManager,
     BaseSessionLockManager,
     InMemorySessionCancelManager,
 )
+from server.usage import RunUsageTracker
 
 
 @dataclass
@@ -35,6 +36,11 @@ class ServiceContainer:
     cancel_manager: BaseSessionCancelManager = field(default_factory=InMemorySessionCancelManager)
     extension_manager: Any = None
     identity_provider: IdentityProvider | None = None
+    dev_login_provider: DevLoginProvider | None = None
+    usage_tracker: RunUsageTracker = field(default_factory=RunUsageTracker)
+    knowledge_service: Any = None
+    metrics_service: Any = None
+    report_service: Any = None
 
 
 def get_container(request: Request) -> ServiceContainer:

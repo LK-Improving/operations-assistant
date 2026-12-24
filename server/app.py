@@ -3,20 +3,23 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import Field
 
-from config.settings import Settings, get_settings
+from config.settings import PROJECT_ROOT, Settings, get_settings
 from core.checkpoint import BaseCheckpointStore, create_checkpoint_store
+from core.context import RuntimeContext
 from core.engine import GraphEngine
 from core.llm import LLMClient
-from core.observability import Tracer, create_tracer
+from core.observability import Tracer
 from core.prompts import PromptManager
-from core.registry import registry
+from core.registry import ToolRegistry, registry
 from domain.bootstrap import build_business_assembly
-from server.auth import create_identity_provider
+from domain.db import DomainDBResources, create_domain_db_resources
+from server.auth import create_dev_login_provider, create_identity_provider
 from server.chat import router as chat_router
 from server.dependencies import ServiceContainer, get_runtime_context
 from server.middleware import (
@@ -28,6 +31,53 @@ from server.middleware import (
     SessionConcurrencyLockMiddleware,
 )
 from server.resume import router as resume_router
+from server.usage import RunUsageTracker, build_tracked_tracer
+
+
+def _load_project_dotenv() -> None:
+    """将根目录 .env 中尚未设置的变量注入进程环境（override=False，绝不覆盖显式环境变量）。"""
+    env_path = PROJECT_ROOT / ".env"
+    if not env_path.is_file():
+        return
+    with contextlib.suppress(ImportError):
+        from dotenv import load_dotenv
+
+        load_dotenv(env_path, override=False)
+
+
+def _register_knowledge_search_tool(target_registry: ToolRegistry, kb_service: Any) -> str:
+    """绑定 M2 知识库检索工具（隐藏 ctx，物理/逻辑强制仅查 published 文档）。"""
+
+    @target_registry.register_tool(
+        name="search_knowledge_base",
+        description=(
+            "执行已发布运营知识库混合检索（BM25 + 真实语义向量 + RRF 融合），"
+            "自动按当前租户与角色隔离。返回带 marker（S1..Sn）、citation_id（S+10位hex）、"
+            "title、source、snippet 的依据片段。"
+        ),
+        roles=["guest", "user", "admin"],
+        tags=["rag", "knowledge", "read"],
+    )
+    async def search_knowledge_base(
+        ctx: RuntimeContext,
+        query: Annotated[str, Field(min_length=1, description="自然语言检索问题或关键词")],
+        top_k: Annotated[
+            int,
+            Field(ge=1, le=10, description="最多返回条数（超过系统硬上限会自动截断）"),
+        ] = 5,
+        use_rerank: Annotated[
+            bool | None,
+            Field(description="是否启用精排器（不传则跟随系统默认配置）"),
+        ] = None,
+    ) -> dict[str, Any]:
+        return await kb_service.search_published_for_agent(
+            ctx,
+            query=query,
+            top_k=top_k,
+            use_rerank=use_rerank,
+        )
+
+    return "search_knowledge_base"
 
 
 def create_app(
@@ -40,6 +90,9 @@ def create_app(
     cancel_manager: BaseSessionCancelManager | None = None,
     llm_client: LLMClient | None = None,
     files_store: Any = None,
+    knowledge_service: Any = None,
+    metrics_service: Any = None,
+    report_service: Any = None,
     auto_create_tables: bool = False,
 ) -> FastAPI:
     """构建 FastAPI 服务实例（支持生产 uvicorn 启动与单测依赖注入）。"""
@@ -49,13 +102,18 @@ def create_app(
         effective_settings.llm_mock_mode if mock_mode is None else mock_mode
     )
     store = checkpoint_store or create_checkpoint_store(effective_settings)
-    obs_tracer = tracer or create_tracer(effective_settings)
+    usage_tracker = RunUsageTracker()
+    obs_tracer = tracer or build_tracked_tracer(effective_settings, usage_tracker)
     session_locks = lock_manager or InMemorySessionLockManager()
     session_cancels = cancel_manager or InMemorySessionCancelManager()
 
-    # 按需安全加载 extensions/（即使整个 extensions/ 目录被裁剪删除也不影响主服务运行）
+    # 按需安全加载 extensions/（rag 由 M2 KnowledgeService 统一接管双 Qdrant 视图与 DB 预热 BM25，避免重复建客户端）
+    enabled_exts = effective_settings.enabled_extensions_list
+    rag_enabled = "rag" in enabled_exts
+    other_exts = [ext for ext in enabled_exts if ext != "rag"]
+
     extension_manager: Any = None
-    if effective_settings.enabled_extensions_list:
+    if other_exts:
         try:
             from extensions.loader import load_enabled_extensions
 
@@ -64,9 +122,52 @@ def create_app(
                 registry,
                 prompts=prompts,
                 tracer=obs_tracer,
+                names=other_exts,
             )
         except ImportError:
             extension_manager = None
+
+    domain_db: DomainDBResources | None = None
+    need_domain_db = (
+        metrics_service is None
+        or report_service is None
+        or (knowledge_service is None and rag_enabled)
+    )
+    if need_domain_db:
+        domain_db = create_domain_db_resources(effective_settings)
+
+    active_metrics_service: Any = metrics_service
+    if active_metrics_service is None and domain_db is not None:
+        from domain.metrics.service import MetricsService
+
+        active_metrics_service = MetricsService(
+            domain_db,
+            app_env=effective_settings.app_env,
+            llm_mock_mode=resolved_mock_mode,
+            rag_enabled=rag_enabled,
+        )
+
+    active_report_service: Any = report_service
+    if active_report_service is None and domain_db is not None:
+        from domain.reports.service import OpsReportService
+
+        active_report_service = OpsReportService(
+            domain_db,
+            checkpoint_store=store,
+        )
+
+    active_kb_service: Any = knowledge_service
+    owns_kb_service = False
+    if active_kb_service is None and rag_enabled and domain_db is not None and settings is not None:
+        with contextlib.suppress(ImportError):
+            from domain.knowledge.service import KnowledgeService
+
+            active_kb_service = KnowledgeService(domain_db)
+            owns_kb_service = True
+
+    registered_kb_tool_name: str | None = None
+    registered_metrics_tools: tuple[str, ...] = ()
+    registered_report_tools: tuple[str, ...] = ()
 
     assembly = build_business_assembly(mock_mode=resolved_mock_mode)
     if llm_client is None:
@@ -104,21 +205,69 @@ def create_app(
         lock_manager=session_locks,
         cancel_manager=session_cancels,
         extension_manager=extension_manager,
+        usage_tracker=usage_tracker,
+        knowledge_service=active_kb_service,
+        metrics_service=active_metrics_service,
+        report_service=active_report_service,
     )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        nonlocal active_kb_service, owns_kb_service
+        nonlocal registered_kb_tool_name, registered_metrics_tools, registered_report_tools
+        if settings is None:
+            _load_project_dotenv()
+            if active_kb_service is None and rag_enabled and domain_db is not None:
+                with contextlib.suppress(ImportError):
+                    from domain.knowledge.service import KnowledgeService
+
+                    active_kb_service = KnowledgeService(domain_db)
+                    owns_kb_service = True
+                    container.knowledge_service = active_kb_service
         provider = create_identity_provider(effective_settings)
+        dev_login_provider = create_dev_login_provider(effective_settings)
         application.state.container = container
         prompts.reload()
         await store.initialize(auto_create_tables=auto_create_tables)
+        if domain_db is not None and auto_create_tables:
+            await domain_db.create_tables_for_tests()
+        if active_metrics_service is not None:
+            from domain.tools.metrics import register_metrics_tools
+
+            registered_metrics_tools = register_metrics_tools(registry, active_metrics_service)
+        if active_report_service is not None:
+            from domain.tools.reports import register_report_tools
+
+            registered_report_tools = register_report_tools(registry, active_report_service)
         if extension_manager is not None:
             await extension_manager.startup()
+        if active_kb_service is not None:
+            await active_kb_service.startup()
+            registered_kb_tool_name = _register_knowledge_search_tool(registry, active_kb_service)
         container.identity_provider = provider
+        container.dev_login_provider = dev_login_provider
         try:
             yield
         finally:
             container.identity_provider = None
+            container.dev_login_provider = None
+            if registered_kb_tool_name is not None:
+                registry.unregister_tool(registered_kb_tool_name)
+                registered_kb_tool_name = None
+            for tool_name in registered_metrics_tools:
+                registry.unregister_tool(tool_name)
+            registered_metrics_tools = ()
+            for tool_name in registered_report_tools:
+                registry.unregister_tool(tool_name)
+            registered_report_tools = ()
+            if active_kb_service is not None and (owns_kb_service or knowledge_service is not None):
+                await active_kb_service.shutdown()
+                if owns_kb_service and settings is None:
+                    container.knowledge_service = None
+                    active_kb_service = None
+                    owns_kb_service = False
+            if domain_db is not None:
+                await domain_db.dispose()
             if extension_manager is not None:
                 await extension_manager.shutdown()
             await store.close()
@@ -159,6 +308,36 @@ def create_app(
         from server.api.files import router as files_router
 
         application.include_router(files_router, dependencies=protected, responses=errors)
+
+    # 安全挂载数据表管理与多表 JOIN 试查子路由（依赖 extensions/files，裁剪后自动跳过）
+    with contextlib.suppress(ImportError):
+        from server.api.datasets import router as datasets_router
+
+        application.include_router(datasets_router, dependencies=protected, responses=errors)
+
+    # 安全挂载 M2 知识库管理与检索调试子路由（全路由强制 Bearer 认证）
+    with contextlib.suppress(ImportError):
+        from server.api.knowledge import router as knowledge_router
+
+        application.include_router(knowledge_router, dependencies=protected, responses=errors)
+
+    # 挂载 M3a 运营指标与数据源状态子路由（全路由强制 Bearer 认证）
+    with contextlib.suppress(ImportError):
+        from server.api.metrics import router as metrics_router
+
+        application.include_router(metrics_router, dependencies=protected, responses=errors)
+
+    # 挂载 M4 运营复盘报告只读查询子路由（全路由强制 Bearer 认证）
+    with contextlib.suppress(ImportError):
+        from server.api.reports import router as reports_router
+
+        application.include_router(reports_router, dependencies=protected, responses=errors)
+
+    # 仅在 dev/test 且显式启用 AUTH_DEV_LOGIN_ENABLED=true 时挂载本机登录签发路由
+    if effective_settings.auth_dev_login_enabled and effective_settings.app_env in {"dev", "test"}:
+        from server.api.auth import router as dev_auth_router
+
+        application.include_router(dev_auth_router)
 
     @application.get("/health", tags=["system"])
     async def health() -> dict[str, str]:

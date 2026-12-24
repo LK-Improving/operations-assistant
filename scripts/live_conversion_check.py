@@ -1,6 +1,6 @@
 """一次性真实模型联调：为什么今天转化率下降。
 
-复用现有 LLMClient 与运营图，只查询本地模拟指标，使用内存 Checkpoint。
+复用现有 LLMClient 与运营图，查询真实数据库指标，使用内存 Checkpoint。
 输出不含 API Key、请求头或完整 Base URL。
 """
 
@@ -103,6 +103,7 @@ def summarize(state: AgentState, events: list[Any]) -> dict[str, Any]:
     if isinstance(analysis, dict):
         public_analysis = {
             "status": analysis.get("status"),
+            "source": analysis.get("source"),
             "reason": _safe_text(analysis.get("reason"), 120),
             "overall_change": analysis.get("overall_change"),
             "mix_effect": analysis.get("mix_effect"),
@@ -143,13 +144,26 @@ def _passed(
         and all(item["ok"] for item in results)
         and analysis is not None
         and analysis.get("status") == "ok"
+        and bool(analysis.get("source"))
         and "流量占比效应" in answer
-        and "本地模拟数据" in answer
+        and "```json" not in answer
     )
 
 
 async def run_question(settings: Settings) -> dict[str, Any]:
+    from domain.db import create_domain_db_resources
+    from domain.metrics.service import MetricsService
+    from domain.tools.metrics import register_metrics_tools
+
     assembly = build_business_assembly(mock_mode=False)
+    domain_db = create_domain_db_resources(settings)
+    metrics_service = MetricsService(
+        domain_db,
+        app_env=settings.app_env,
+        llm_mock_mode=False,
+        rag_enabled="rag" in settings.enabled_extensions_list,
+    )
+    registered = register_metrics_tools(registry, metrics_service)
     llm = LLMClient.from_settings(settings, mock_mode=False, mock_handler=None)
     prompts = PromptManager(settings.prompts_path)
     prompts.reload()
@@ -168,8 +182,13 @@ async def run_question(settings: Settings) -> dict[str, Any]:
         user_id=settings.engine_default_user_id,
         roles=tuple(settings.default_roles_list),
     )
-    events = [event async for event in engine.astream(state, ctx, QUESTION)]
-    return summarize(state, events)
+    try:
+        events = [event async for event in engine.astream(state, ctx, QUESTION)]
+        return summarize(state, events)
+    finally:
+        for name in registered:
+            registry.unregister_tool(name)
+        await domain_db.dispose()
 
 
 def main(argv: list[str] | None = None) -> int:

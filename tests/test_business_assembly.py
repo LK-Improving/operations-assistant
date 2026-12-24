@@ -17,10 +17,12 @@ from core.context import AgentState, RuntimeContext
 from core.engine import END, EngineRuntime, StateGraph
 from core.events import AgentEvent, EventType
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk
-from core.registry import ToolRegistry, registry
+from core.registry import ToolRegistry
 from domain.bootstrap import BusinessAssembly, build_business_assembly
 from domain.mock_llm import operations_mock_handler
+from domain.tools.metrics import register_metrics_tools
 from server.app import create_app
+from tests.metrics_helpers import create_seeded_metrics_service
 
 GRAPH_NAME = "custom_business_agent"
 MARKER = "custom-business-executed"
@@ -80,16 +82,23 @@ def test_default_assembly_keeps_operations_contract() -> None:
     assert "refund_order" not in inspect.getsource(LLMClient._stream_mock)
 
 
-def test_operations_tool_registration_stays_idempotent() -> None:
-    build_business_assembly()
-    before = [item["name"] for item in registry.list_tools()]
-    build_business_assembly()
-    after = [item["name"] for item in registry.list_tools()]
+@pytest.mark.asyncio
+async def test_operations_tool_registration_stays_idempotent(tmp_path: Path) -> None:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'idem.db').as_posix()}"
+    db, metrics_svc = await create_seeded_metrics_service(db_url)
+    try:
+        reg = ToolRegistry()
+        register_metrics_tools(reg, metrics_svc)
+        before = [item["name"] for item in reg.list_tools()]
+        register_metrics_tools(reg, metrics_svc)
+        after = [item["name"] for item in reg.list_tools()]
 
-    assert before == after
-    assert before.count("get_metrics") == 1
-    assert before.count("get_channel_metrics") == 1
-    assert not {"lookup_order", "refund_order"}.intersection(before)
+        assert before == after
+        assert before.count("get_metrics") == 1
+        assert before.count("get_channel_metrics") == 1
+        assert not {"lookup_order", "refund_order"}.intersection(before)
+    finally:
+        await db.dispose()
 
 
 def test_mock_mode_override_does_not_replace_external_client(jwt_settings: Settings) -> None:
@@ -145,74 +154,92 @@ async def test_metrics_mock_respects_visibility_and_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_metrics_schema_permissions_and_values() -> None:
-    build_business_assembly()
-    spec = registry.get_tool("get_metrics")
-    assert spec is not None and not spec.requires_approval
-    assert "read" in spec.tags
-    reg = ToolRegistry()
-    reg.register_tool(spec.func, roles=spec.roles)
-    guest = RuntimeContext()
-    params = reg.get_openai_tools(guest)[0]["function"]["parameters"]
-    assert set(params["properties"]) == {"day"}
-    assert params["required"] == ["day"]
-    outsider = RuntimeContext(roles=("external",))
-    assert reg.get_openai_tools(outsider) == []
-    denied = await reg.execute_tool(
-        "get_metrics", {"day": "昨天", "ctx": {"roles": ["admin"]}}, outsider
-    )
-    assert denied.permission_denied
-    invalid = await reg.execute_tool("get_metrics", {"day": "上周"}, guest)
-    assert not invalid.ok
-    result = await reg.execute_tool("get_metrics", {"day": "昨天"}, guest)
-    assert result.ok
-    assert json.loads(result.content) == {
-        "source": "本地模拟数据",
-        "day": "昨天",
-        "visitors": 12000,
-        "paying_buyers": 600,
-        "gmv_yuan": 108000,
-        "conversion_pct": 5,
-        "previous_day": "前天",
-        "gmv_change_pct": 35,
-        "conversion_change_pp": 1,
-    }
+async def test_metrics_schema_permissions_and_values(tmp_path: Path) -> None:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'perm.db').as_posix()}"
+    db, metrics_svc = await create_seeded_metrics_service(db_url)
+    try:
+        reg = ToolRegistry()
+        register_metrics_tools(reg, metrics_svc)
+        spec = reg.get_tool("get_metrics")
+        assert spec is not None and not spec.requires_approval
+        assert "read" in spec.tags
+        guest = RuntimeContext(tenant_id="tenant-a")
+        params = reg.get_openai_tools(guest)[0]["function"]["parameters"]
+        assert "ctx" not in params["properties"]
+        assert "day" in params["properties"]
+        outsider = RuntimeContext(tenant_id="tenant-a", roles=("external",))
+        assert reg.get_openai_tools(outsider) == []
+        denied = await reg.execute_tool(
+            "get_metrics", {"day": "昨天", "ctx": {"roles": ["admin"]}}, outsider
+        )
+        assert denied.permission_denied
+        invalid = await reg.execute_tool("get_metrics", {"day": "上周"}, guest)
+        assert not invalid.ok
+        result = await reg.execute_tool("get_metrics", {"day": "昨天"}, guest)
+        assert result.ok
+        payload = json.loads(result.content)
+        assert payload["found"] is True
+        assert payload["source"] == "SQLite"
+        assert payload["day"] == "昨天"
+        assert payload["visitors"] == 12400
+        assert payload["paying_buyers"] == 620
+        assert payload["gmv_yuan"] == 118500
+        assert payload["net_gmv_yuan"] == 110000
+        assert payload["conversion_pct"] == 5.0
+        assert payload["previous_day"] == "前天"
+        assert payload["gmv_change_pct"] == 8.15
+        assert payload["conversion_change_pp"] == 0.04
+        missing = json.loads(
+            (await reg.execute_tool("get_metrics", {"day": "2020-01-01"}, guest)).content
+        )
+        assert missing["found"] is False
+    finally:
+        await db.dispose()
 
 
 @pytest.mark.asyncio
-async def test_metrics_chat(jwt_settings: Settings, sign_token: Callable[..., str]) -> None:
-    app = create_app(jwt_settings, mock_mode=True)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://test",
-            headers={"Authorization": f"Bearer {sign_token()}"},
-        ) as client,
-    ):
-        for text, expected, call_count in [
-            ("你好", "运营助手", 0),
-            ("帮我修改GMV", "只读", 0),
-            ("上周的运营指标", "仅支持", 0),
-            ("查询运营指标", "上升1个百分点", 1),
-            ("今天的支付转化率呢", "下降0.5个百分点", 1),
-        ]:
-            response = await client.post("/api/v1/chat/sync", json={"message": text})
-            assert response.status_code == 200
-            body = response.json()
-            assert body["status"] == "completed"
-            assert expected in body["answer"]
-            saved = await app.state.container.checkpoint_store.get_latest_checkpoint(
-                body["session_id"]
-            )
-            assert saved is not None
-            results = [m for m in saved.state.messages if m["role"] == "tool"]
-            assert len(results) == call_count
-            if call_count:
-                payload = json.loads(results[0]["content"])
-                assert json.loads(body["answer"].split("```")[1].removeprefix("json")) == payload
-                assert payload["source"] == "本地模拟数据"
-                assert payload["day"] == ("今天" if "今天" in text else "昨天")
+async def test_metrics_chat(
+    jwt_settings: Settings,
+    sign_token: Callable[..., str],
+    tmp_path: Path,
+) -> None:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'chat.db').as_posix()}"
+    db, metrics_svc = await create_seeded_metrics_service(db_url)
+    app = create_app(jwt_settings, mock_mode=True, metrics_service=metrics_svc)
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {sign_token()}"},
+            ) as client,
+        ):
+            for text, expected, call_count in [
+                ("你好", "运营助手", 0),
+                ("帮我修改GMV", "只读", 0),
+                ("上周的运营指标", "仅支持", 0),
+                ("查询运营指标", "上升0.04个百分点", 1),
+                ("今天的支付转化率呢", "下降0.5个百分点", 1),
+            ]:
+                response = await client.post("/api/v1/chat/sync", json={"message": text})
+                assert response.status_code == 200
+                body = response.json()
+                assert body["status"] == "completed"
+                assert expected in body["answer"]
+                assert "```json" not in body["answer"]
+                saved = await app.state.container.checkpoint_store.get_latest_checkpoint(
+                    body["session_id"]
+                )
+                assert saved is not None
+                results = [m for m in saved.state.messages if m["role"] == "tool"]
+                assert len(results) == call_count
+                if call_count:
+                    payload = json.loads(results[0]["content"])
+                    assert payload["source"] == "SQLite"
+                    assert payload["day"] == ("今天" if "今天" in text else "昨天")
+    finally:
+        await db.dispose()
 
 
 @pytest.mark.asyncio
@@ -397,7 +424,7 @@ def test_importing_bootstrap_does_not_register_operations_business() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_default_assembly_registers_operations_tools_once() -> None:
+def test_default_assembly_does_not_register_hardcoded_tools() -> None:
     result = _run_isolated(
         "\n".join(
             [
@@ -407,9 +434,7 @@ def test_default_assembly_registers_operations_tools_once() -> None:
                 "first = domain.bootstrap.build_business_assembly(mock_mode=False)",
                 "second = domain.bootstrap.build_business_assembly(mock_mode=True)",
                 "names = [item['name'] for item in registry.list_tools()]",
-                "assert names.count('get_metrics') == 1, names",
-                "assert names.count('get_channel_metrics') == 1, names",
-                "assert set(names) == {'get_metrics', 'get_channel_metrics'}, names",
+                "assert names == [], names",
                 "assert first.graph.name == 'operations_assistant'",
                 "assert set(first.graph.nodes) == {'operations_agent'}",
                 "assert second.graph.name == first.graph.name",

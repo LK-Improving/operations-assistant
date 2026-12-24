@@ -10,9 +10,13 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import domain.knowledge.models  # noqa: F401  确保知识库 ORM 表注册到 DomainBase.metadata
+import domain.metrics.models  # noqa: F401  确保运营指标 ORM 表注册到 DomainBase.metadata
+import domain.reports.models  # noqa: F401  确保运营复盘报告 ORM 表注册到 DomainBase.metadata
 from alembic import context
 from config.settings import get_settings
 from core.checkpoint import Base, _ensure_sqlite_parent_dir
+from domain.db import DomainBase
 
 logger = logging.getLogger("alembic.env")
 
@@ -26,7 +30,7 @@ settings = get_settings()
 resolved_url = settings.resolved_database_url
 config.set_main_option("sqlalchemy.url", resolved_url.replace("%", "%%"))
 
-target_metadata = Base.metadata
+target_metadata = [Base.metadata, DomainBase.metadata]
 
 
 def run_migrations_offline() -> None:

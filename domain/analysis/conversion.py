@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -185,10 +186,12 @@ def clear_conversion_analysis_for_new_turn(state: AgentState) -> None:
         state.data.pop("conversion_analysis", None)
 
 
-def record_conversion_analysis(state: AgentState) -> None:
+def record_conversion_analysis(state: AgentState, *, run_id: str | None = None) -> None:
     """用当前用户消息之后的有效回执写入结果。收集过程中不清除本轮已写入的数据。"""
     payload = conversion_analysis_from_messages(state.messages)
     if payload is not None:
+        if run_id:
+            payload["run_id"] = run_id
         state.data["conversion_analysis"] = payload
         return
     if state.data.get("needs_continue"):
@@ -202,11 +205,14 @@ def conversion_analysis_from_messages(messages: list[dict[str, Any]]) -> dict[st
     if "转化率" not in text or _WHY_CONVERSION.search(text) is None:
         return None
     metrics = _metrics_in_turn(turn)
-    if metrics is None or metrics.get("conversion_change_pp", 0) >= 0:
+    if metrics is None:
         return None
-    current_day = str(metrics.get("day", ""))
-    baseline_day = str(metrics.get("previous_day", ""))
-    if baseline_day not in ("今天", "昨天"):
+    conv_change = metrics.get("conversion_change_pp")
+    if isinstance(conv_change, bool) or not isinstance(conv_change, (int, float)) or conv_change >= 0:
+        return None
+    current_day = str(metrics.get("day", "")).strip()
+    baseline_day = str(metrics.get("previous_day", "")).strip()
+    if not current_day or not baseline_day or baseline_day == current_day:
         return None
     channels = _channels_in_turn(turn)
     current = channels.get(current_day)
@@ -264,10 +270,16 @@ def _metrics_in_turn(turn: list[dict[str, Any]]) -> dict[str, Any] | None:
         if message.get("role") != "tool" or message.get("name") != "get_metrics":
             continue
         row = _json_object(message.get("content"))
+        if row is None or row.get("found") is False:
+            continue
+        day = row.get("day")
+        gmv = row.get("gmv_yuan")
         if (
-            row is not None
-            and row.get("day") in ("今天", "昨天")
-            and isinstance(row.get("gmv_yuan"), int)
+            isinstance(day, str)
+            and day.strip()
+            and not isinstance(gmv, bool)
+            and isinstance(gmv, (int, float))
+            and math.isfinite(float(gmv))
             and "conversion_pct" in row
         ):
             found = row
@@ -280,15 +292,20 @@ def _channels_in_turn(turn: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if message.get("role") != "tool" or message.get("name") != "get_channel_metrics":
             continue
         row = _json_object(message.get("content"))
-        channels = row.get("channels") if row is not None else None
+        if row is None or row.get("found") is False:
+            continue
+        day = row.get("day")
+        channels = row.get("channels")
         if (
-            row is not None
-            and row.get("day") in ("今天", "昨天")
+            isinstance(day, str)
+            and day.strip()
             and isinstance(channels, list)
+            and not isinstance(row.get("visitors"), bool)
             and isinstance(row.get("visitors"), int)
+            and not isinstance(row.get("paying_buyers"), bool)
             and isinstance(row.get("paying_buyers"), int)
         ):
-            found[str(row["day"])] = row
+            found[day.strip()] = row
     return found
 
 

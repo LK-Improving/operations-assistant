@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
 from extensions.files.models import AttachmentRef
-from extensions.files.storage import FileStore
+from extensions.files.storage import AttachmentValidationError, FileStore
 from server.dependencies import ContainerDep, RuntimeContextDep
 
 router = APIRouter(prefix="/api/v1/files", tags=["files"])
@@ -30,6 +31,21 @@ def _resolve_file_store(request: Request, container: ContainerDep) -> FileStore:
     return store
 
 
+def _require_user_or_admin(ctx: RuntimeContextDep) -> None:
+    """统一附件写/删权限：要求 user 或 admin 角色（AUTH_MODE=mock 固定 guest 返回 403）。"""
+    if not ctx.has_any_role(("user", "admin")):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "FILES_USER_REQUIRED",
+                "message": (
+                    "权限不足：上传或删除附件需要 user 或 admin 角色。"
+                    "若当前为 AUTH_MODE=mock（guest），请使用 scripts/dev_issue_jwt.py 签发 user/admin JWT 并切换连接配置。"
+                ),
+            },
+        )
+
+
 @router.post("/upload", response_model=AttachmentRef, status_code=201)
 async def upload_file(
     request: Request,
@@ -42,6 +58,12 @@ async def upload_file(
     ] = None,
 ) -> AttachmentRef:
     """上传附件并返回轻量 AttachmentRef 引用（图片仅落盘并返回引用元数据，绝不返回或写入 Base64）。"""
+    try:
+        _require_user_or_admin(ctx)
+    except HTTPException:
+        await file.close()
+        raise
+
     store = _resolve_file_store(request, container)
     max_bytes = store.config.max_upload_bytes
 
@@ -75,13 +97,19 @@ async def upload_file(
     effective_session = (session_id or "").strip() or (request.headers.get("X-Session-Id") or "").strip() or None
     data = b"".join(chunks)
     try:
-        ref = store.save_bytes(
+        ref = await asyncio.to_thread(
+            store.save_bytes,
             data,
             filename=file.filename or "unnamed_file",
             content_type=file.content_type,
             ctx=ctx,
             session_id=effective_session,
         )
+    except AttachmentValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": exc.code, "message": exc.message},
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
@@ -117,7 +145,7 @@ async def get_file_ref(
     """获取单个附件的 AttachmentRef 引用详情（含权限隔离校验）。"""
     store = _resolve_file_store(request, container)
     ref = store.get_ref(attachment_id)
-    if ref is None:
+    if ref is None or ref.owner_tenant_id != ctx.tenant_id:
         raise HTTPException(
             status_code=404,
             detail={"error": "ATTACHMENT_NOT_FOUND", "message": f"未找到附件 '{attachment_id}'。"},
@@ -140,7 +168,8 @@ async def delete_file(
     container: ContainerDep,
     ctx: RuntimeContextDep,
 ) -> dict[str, Any]:
-    """删除附件（仅限上传者本人或 admin 角色）。"""
+    """删除附件（仅限同租户上传者本人或同租户 admin 角色）。"""
+    _require_user_or_admin(ctx)
     store = _resolve_file_store(request, container)
     try:
         deleted = store.delete(attachment_id, ctx)

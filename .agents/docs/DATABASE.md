@@ -8,7 +8,11 @@
 - **连接配置**：`config/settings.py` 的 `DATABASE_URL` → `resolved_database_url`：
   - 默认开发库：`sqlite+aiosqlite:///./data/agent_checkpoints.db`（连接时自动开启 `PRAGMA foreign_keys=ON`）。
   - 生产推荐：`postgresql+asyncpg://...`（需安装 `--extra postgres`）；标准 `postgresql://` / `postgres://` 与 `sqlite:///` 前缀会被自动规范化为异步驱动。
-- **迁移目录**：`alembic.ini`、`alembic/env.py`、`alembic/versions/0001_init_checkpoints.py`（当前 `head`：`0001_init_checkpoints`）。
+- **迁移目录**：`alembic.ini`、`alembic/env.py`（`target_metadata = [Base.metadata, DomainBase.metadata]`）、`alembic/versions/`：
+  - `0001_init_checkpoints`：核心 `agent_checkpoints`、`agent_approvals`（`core/checkpoint.py`）
+  - `0002_init_knowledge_base`：业务层 `kb_knowledge_bases`、`kb_documents`、`kb_chunks`（`domain/db.py` + `domain/knowledge/models.py`）
+  - `0003_init_metrics`：业务层 `ops_daily_metrics`、`ops_channel_daily_metrics`（`domain/db.py` + `domain/metrics/models.py`）
+  - `0004_init_ops_reports`（当前 `head`）：业务层 `ops_reports`（`domain/db.py` + `domain/reports/models.py`）
 
 ### 1.1 `agent_checkpoints`
 
@@ -46,7 +50,116 @@
 
 ---
 
-## 2. 扩展层独立存储（不纳入核心 Alembic，确保可一键裁剪）
+## 2. 业务领域层存储（M2 知识库，独立 `DomainBase` + `domain/db.py`）
+
+> 复用同一 `settings.resolved_database_url`（生产 PostgreSQL 16，本机若 `5432`/`5433` 已占用可使用 `POSTGRES_PORT=15432`，容器内部通信仍为 `postgres:5432`），但维持独立 `AsyncEngine` 与 `DomainBase`，纳入 `alembic` `0002_init_knowledge_base` 迁移。
+
+### 2.1 `kb_knowledge_bases`
+
+| 列名 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| `kb_id` | `String(64)` | PK | `kb_<12hex>` |
+| `tenant_id` | `String(128)` | Not Null, Index | 强租户归属 |
+| `name` | `String(128)` | Not Null, UQ(`tenant_id`, `name`) | 租户内唯一 |
+| `description` | `Text` | Not Null, Default `''` | 知识库简介 |
+| `allowed_roles_json` | `Text` | Not Null, Default `'[]'` | 可见角色 JSON 数组（空为同租户全员） |
+| `embedding_model` | `String(128)` | Not Null, Default `''` | 绑定向量模型名（防不同模型混写） |
+| `embedding_dims` | `Integer` | Nullable | 绑定向量维度 |
+| `created_by` | `String(128)` | Not Null | 创建者 ID |
+| `created_at` / `updated_at` | `DateTime(timezone=True)` | Not Null | UTC 时间 |
+
+### 2.2 `kb_documents`
+
+| 列名 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| `doc_id` | `String(64)` | PK | `doc_<12hex>` |
+| `kb_id` | `String(64)` | FK → `kb_knowledge_bases.kb_id` (`CASCADE`), Index | 所属知识库 |
+| `tenant_id` | `String(128)` | Not Null, Index | 冗余租户列（无 Join SQL 隔离） |
+| `title` / `filename` | `String(255)` | Not Null | 标题与清洗后文件名 |
+| `file_ext` / `content_type` | `String(16)` / `String(128)` | Not Null | 支持 `.txt`/`.md`/`.pdf`/`.docx`/`.xlsx` |
+| `size_bytes` / `sha256` | `Integer` / `String(64)` | Not Null | 字节数与内容哈希 |
+| `storage_rel_path` | `String(255)` | Not Null | 相对 `FILES_UPLOAD_DIR` 安全路径 |
+| `allowed_roles_json` | `Text` | Not Null | 继承 KB 或收紧为子集 |
+| `status` | `String(32)` | Not Null, Index | `uploaded` / `parsing` / `indexed` / `published` / `disabled` / `failed` |
+| `chunk_count` / `index_version` | `Integer` | Not Null, Default `0` | 切片数量与重试版本号 |
+| `embedding_model` / `embedding_dims` | `String(128)` / `Integer` | Nullable | 索引向量空间元数据 |
+| `error_code` / `error_message` | `String(64)` / `Text` | Nullable | 脱敏失败原因 |
+| `uploaded_by` / `published_by` | `String(128)` | Not Null / Nullable | 操作人 |
+| `published_at` / `disabled_at` / `created_at` / `updated_at` | `DateTime(timezone=True)` | - | UTC 时间 |
+
+### 2.3 `kb_chunks`
+
+| 列名 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| `chunk_id` | `String(64)` | PK | `chk_<doc_hex>_<seq>` |
+| `doc_id` / `kb_id` | `String(64)` | FK (`CASCADE`), Index | 所属文档与知识库 |
+| `tenant_id` | `String(128)` | Not Null, Index | 冗余租户列 |
+| `chunk_index` | `Integer` | Not Null, UQ(`doc_id`, `chunk_index`) | 文档内顺序号 |
+| `title` / `source` / `content` | `String(255)` / `String(255)` / `Text` | Not Null | 切片标题、页码/工作表来源、原文 |
+| `char_count` | `Integer` | Not Null | 字符数 |
+| `allowed_roles_json` | `Text` | Not Null | 镜像文档权限 |
+| `status` | `String(32)` | Not Null, Index | 镜像文档状态（加速 BM25 预热扫描） |
+| `qdrant_point_id` | `String(64)` | Nullable | 对应 Qdrant UUID |
+| `metadata_json` | `Text` | Not Null | 页码、章节、Sheet、行区间、表头 JSON |
+| `created_at` | `DateTime(timezone=True)` | Not Null | UTC 时间 |
+
+> **Qdrant 双视图（Scheme X）**：`QDRANT_COLLECTION`（默认 `agent_knowledge_base`）物理仅存 `published` 文档向量；`<collection>_staging`（默认 `agent_knowledge_base_staging`）仅存 `indexed` 预览向量。两者在启动期均校验向量维度一致性并幂等建立 `tenant_id`、`allowed_roles`、`kb_id`、`doc_id`、`status` 5 个 KEYWORD Payload 索引。
+
+### 2.4 `ops_daily_metrics`（M3a 运营指标整体日表）
+
+> **口径与时区约定**：与 M2 知识库规则文档一致，`paying_buyers` 已剔除取消单与刷单测试单，`net_gmv_amount = gmv_amount - cancelled_amount - test_order_amount - refund_amount`。金额/比率全链路使用 `Numeric` + Python `Decimal`（`ROUND_HALF_UP`）精确核算；区间转化率按 `sum(paying_buyers)/sum(visitors)` 加权计算（严禁日转化率算术平均）。`scripts/seed_metrics.py` 必须显式指定 `--tenant-id` 并默认按 `Asia/Shanghai`（UTC+8）计算 `--anchor-date`。
+
+| 列名 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| `tenant_id` | `String(128)` | PK(1), Index(`tenant_id`, `metric_date`) | 联合主键首位，强租户隔离 |
+| `metric_date` | `Date` | PK(2) | 自然日（`Asia/Shanghai`） |
+| `visitors` | `Integer` | Not Null, `>= 0` | 全站独立访客数（UV） |
+| `paying_buyers` | `Integer` | Not Null, `0 <= buyers <= visitors` | 剔除取消单与刷单测试单后的有效去重支付买家数 |
+| `paid_orders` | `Integer` | Not Null, `>= 0` | 有效支付订单数 |
+| `gmv_amount` / `cancelled_amount` / `test_order_amount` / `refund_amount` / `net_gmv_amount` | `Numeric(14, 2)` | Not Null | 成交、取消、刷单测试、退款与净成交额 |
+| `conversion_rate` | `Numeric(10, 6)` | Not Null | 比例值（`paying_buyers / visitors`） |
+| `data_source` / `ingested_by` | `String(64)` / `String(128)` | Not Null | 来源标签（如 `postgresql` / `sqlite`）与导入者 |
+| `updated_at` | `DateTime(timezone=True)` | Not Null | UTC 更新时间 |
+
+### 2.5 `ops_channel_daily_metrics`（M3a 运营指标分渠道明细表）
+
+> **归因说明**：样本与校验规则按**互斥归因（无跨渠道去重）**构建（`自然流量`、`广告流量`、`活动流量`、`会员复购`），每日各渠道的访客、买家、订单与 5 项金额之和必须与 `ops_daily_metrics` 严格闭合一致，支持 `conversion_analysis` 三项效应分解。
+
+| 列名 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| `tenant_id` | `String(128)` | PK(1), FK → `ops_daily_metrics` (`CASCADE`) | 联合主键首位，强租户隔离 |
+| `metric_date` | `Date` | PK(2), FK → `ops_daily_metrics` (`CASCADE`) | 自然日 |
+| `channel` | `String(64)` | PK(3) | 渠道名称 |
+| `visitors` / `paying_buyers` / `paid_orders` | `Integer` | Not Null, 边界 CHECK | 同整体日表口径 |
+| `gmv_amount` / `cancelled_amount` / `test_order_amount` / `refund_amount` / `net_gmv_amount` | `Numeric(14, 2)` | Not Null | 保留全量扣减字段保障闭合对账 |
+| `visitor_share` / `conversion_rate` | `Numeric(10, 6)` | Not Null | 渠道流量占比与内部转化率 |
+| `updated_at` | `DateTime(timezone=True)` | Not Null | UTC 更新时间 |
+
+### 2.6 `ops_reports`（M4 运营复盘报告发布与幂等账本）
+
+> **审批与执行分离**：`agent_approvals` 仅记录审批决定，`ops_reports` 通过双唯一约束与状态机（`pending_approval → publishing → published / failed`，或 `pending_approval → rejected`）确保严格一次发布且严禁盲重试。`REPORTS_REQUIRE_FOUR_EYES` 默认 `false`（单 `admin` 可完成联调与验收），设为 `true` 时强制发起人与审批人分离。
+
+| 列名 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| `id` | `String(64)` | PK | `rpt_<12hex>` |
+| `tenant_id` | `String(128)` | Not Null, Index | 强租户隔离键 |
+| `session_id` | `String(128)` | Not Null, Index | 来源会话 ID |
+| `approval_id` | `String(64)` | Nullable, UQ(`tenant_id`, `approval_id`) | 绑定 `agent_approvals.approval_id` |
+| `idempotency_key` | `String(128)` | Not Null, UQ(`tenant_id`, `idempotency_key`) | `rpt_<sha256[:32]>`（绑定租户/会话/审批单/参数哈希） |
+| `args_hash` | `String(64)` | Not Null | 规范化报告入参 SHA-256 |
+| `title` / `period_label` / `target_channel` | `String(255)` / `String(64)` / `String(64)` | Not Null | 报告标题、统计周期与发布目标 |
+| `content_markdown` | `Text` | Not Null | 报告 Markdown 正文（≤ 50,000 字符） |
+| `citations_json` / `metrics_snapshot_json` | `Text` | Not Null | 引用列表与指标快照 JSON（禁内联 Base64） |
+| `status` | `String(32)` | Not Null, CHECK, Index | `pending_approval` / `publishing` / `published` / `rejected` / `failed` |
+| `error_code` / `error_message` | `String(64)` / `Text` | Nullable | 脱敏失败原因 |
+| `created_by` / `approved_by` / `review_comment` | `String(128)` / `String(128)` / `Text` | Not Null / Nullable / Nullable | 发起人、审批人与审批意见 |
+| `created_at` / `updated_at` / `published_at` | `DateTime(timezone=True)` | - | UTC 时间（`published_at` 仅成功发布非空） |
+
+复合索引：`ix_ops_reports_tenant_created (tenant_id, created_at)`、`ix_ops_reports_tenant_status (tenant_id, status)`、`ix_ops_reports_tenant_session (tenant_id, session_id)`。
+
+---
+
+## 3. 扩展层独立存储（不纳入核心 Alembic，确保可一键裁剪）
 
 | 扩展 | 默认路径 / 后端 | 表 / 索引结构 | 隔离键 |
 | --- | --- | --- | --- |

@@ -1,18 +1,28 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import logging
 import math
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from core.context import RuntimeContext
-from extensions.rag.models import KnowledgeChunk, RAGConfig, RAGDependencyError, RetrievalHit
+from extensions.rag.models import (
+    EmbeddingConfigError,
+    EmbeddingDimensionMismatchError,
+    KnowledgeChunk,
+    RAGConfig,
+    RAGDependencyError,
+    RetrievalHit,
+)
 
 logger = logging.getLogger("agent.extensions.rag")
 
@@ -39,9 +49,36 @@ class BaseEmbeddingProvider(ABC):
     def dims(self) -> int:
         """向量维度。"""
 
+    @property
+    def model_name(self) -> str:
+        """返回向量模型标识（供元数据一致性校验）。"""
+        return type(self).__name__
+
     @abstractmethod
     def embed(self, text: str) -> list[float]:
-        """将单段文本编码为归一化稠密向量。"""
+        """将单段文档文本编码为归一化稠密向量（不附加 query 指令前缀）。"""
+
+    def embed_query(self, text: str) -> list[float]:
+        """将检索 query 编码为向量（子类可覆盖以仅对 query 附加指令前缀）。"""
+        return self.embed(text)
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        """批量编码文档文本。"""
+        return [self.embed(t) for t in texts]
+
+    async def aembed_query(self, text: str) -> list[float]:
+        """异步编码单条查询文本（避免阻塞 FastAPI 事件循环）。"""
+        return await asyncio.to_thread(self.embed_query, text)
+
+    async def aembed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        """异步批量编码文档文本。"""
+        return await asyncio.to_thread(self.embed_documents, texts)
+
+    def close(self) -> None:  # noqa: B027
+        """释放同步连接（默认无操作）。"""
+
+    async def aclose(self) -> None:  # noqa: B027
+        """释放异步连接（默认无操作）。"""
 
 
 class BaseSparseRetriever(ABC):
@@ -132,73 +169,306 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=False))
 
 
+def _is_loopback_base_url(base_url: str) -> bool:
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
+
+
+def _normalize_and_validate_vector(
+    raw_vec: Sequence[float],
+    *,
+    expected_dims: int | None,
+    model_name: str,
+) -> list[float]:
+    vec = [float(x) for x in raw_vec]
+    if not vec:
+        raise EmbeddingDimensionMismatchError(f"Embedding 模型 '{model_name}' 返回了空向量。")
+    if expected_dims is not None and len(vec) != expected_dims:
+        raise EmbeddingDimensionMismatchError(
+            f"Embedding 维度不匹配：模型 '{model_name}' 返回 {len(vec)} 维，"
+            f"期望 {expected_dims} 维。请检查 EMBEDDING_DIMS 或切换独立 Qdrant Collection。"
+        )
+    if not all(math.isfinite(x) for x in vec):
+        raise ValueError(f"Embedding 模型 '{model_name}' 返回了非法非有限数值（NaN/Inf）。")
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm <= 0.0:
+        raise ValueError(f"Embedding 模型 '{model_name}' 返回了零向量。")
+    return [x / norm for x in vec]
+
+
+class OpenAICompatibleEmbeddingProvider(BaseEmbeddingProvider):
+    """OpenAI 兼容真实语义 Embedding 提供方（支持本机 Ollama 及云端兼容 API）。
+
+    设计约束：
+    - `query_instruction` 仅作用于 `embed_query()` / `aembed_query()`，适配
+      Qwen3-Embedding 等需要 `Instruct: {task}\\nQuery:{query}` 的模型；文档入库绝不加前缀。
+    - 强制按 `batch_size` 分批请求并透传 `timeout`，避免本地推理或大文档超时。
+    - 校验返回向量维度与有限性，严禁静默降级至 HashingEmbeddingProvider。
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        dims: int,
+        query_instruction: str = "",
+        batch_size: int = 16,
+        timeout_seconds: float = 60.0,
+        max_retries: int = 2,
+    ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        cleaned_model = model.strip()
+        if not cleaned_url or not cleaned_model:
+            raise EmbeddingConfigError(
+                "EMBEDDING_BASE_URL 与 EMBEDDING_MODEL 不能为空；严禁静默退化为哈希向量。"
+            )
+        if dims < 16:
+            raise EmbeddingConfigError(f"EMBEDDING_DIMS 必须 >= 16，当前为 {dims}。")
+        resolved_key = api_key.strip()
+        if not resolved_key:
+            if _is_loopback_base_url(cleaned_url):
+                resolved_key = "ollama"
+            else:
+                raise EmbeddingConfigError(
+                    "访问非本机 Embedding API 必须配置 EMBEDDING_API_KEY。"
+                )
+
+        self._base_url = cleaned_url
+        self._model = cleaned_model
+        self._api_key = resolved_key
+        self._dims = int(dims)
+        self._query_instruction = query_instruction.strip()
+        self._batch_size = max(1, int(batch_size))
+        self._timeout = float(timeout_seconds)
+        self._max_retries = max(0, int(max_retries))
+        self._sync_client: Any = None
+        self._async_client: Any = None
+
+    @classmethod
+    def from_config(cls, config: RAGConfig) -> OpenAICompatibleEmbeddingProvider:
+        return cls(
+            base_url=config.embedding_base_url,
+            model=config.embedding_model,
+            api_key=config.embedding_api_key,
+            dims=config.embedding_dims,
+            query_instruction=config.embedding_query_instruction,
+            batch_size=config.embedding_batch_size,
+            timeout_seconds=config.embedding_timeout_seconds,
+        )
+
+    @property
+    def dims(self) -> int:
+        return self._dims
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    def format_query_text(self, query: str) -> str:
+        """仅在 query 侧按配置附加指令前缀；未配置指令时原样返回。"""
+        cleaned = query.strip()
+        if not self._query_instruction:
+            return cleaned
+        return f"Instruct: {self._query_instruction}\nQuery:{cleaned}"
+
+    def _get_sync_client(self) -> Any:
+        if self._sync_client is None:
+            openai_mod = importlib.import_module("openai")
+            self._sync_client = openai_mod.OpenAI(
+                base_url=self._base_url,
+                api_key=self._api_key,
+                timeout=self._timeout,
+                max_retries=self._max_retries,
+            )
+        return self._sync_client
+
+    def _get_async_client(self) -> Any:
+        if self._async_client is None:
+            openai_mod = importlib.import_module("openai")
+            self._async_client = openai_mod.AsyncOpenAI(
+                base_url=self._base_url,
+                api_key=self._api_key,
+                timeout=self._timeout,
+                max_retries=self._max_retries,
+            )
+        return self._async_client
+
+    def _parse_response(self, response: Any, expected_count: int) -> list[list[float]]:
+        items = sorted(list(getattr(response, "data", [])), key=lambda d: getattr(d, "index", 0))
+        if len(items) != expected_count:
+            raise RuntimeError(
+                f"Embedding 响应条数异常：期望 {expected_count}，实际 {len(items)}。"
+            )
+        return [
+            _normalize_and_validate_vector(
+                item.embedding,
+                expected_dims=self._dims,
+                model_name=self._model,
+            )
+            for item in items
+        ]
+
+    def embed(self, text: str) -> list[float]:
+        return self.embed_documents([text])[0]
+
+    def embed_query(self, text: str) -> list[float]:
+        formatted = self.format_query_text(text)
+        client = self._get_sync_client()
+        resp = client.embeddings.create(model=self._model, input=[formatted])
+        return self._parse_response(resp, 1)[0]
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        client = self._get_sync_client()
+        results: list[list[float]] = []
+        for start in range(0, len(texts), self._batch_size):
+            batch = [str(t) for t in texts[start : start + self._batch_size]]
+            resp = client.embeddings.create(model=self._model, input=batch)
+            results.extend(self._parse_response(resp, len(batch)))
+        return results
+
+    async def aembed_query(self, text: str) -> list[float]:
+        formatted = self.format_query_text(text)
+        client = self._get_async_client()
+        resp = await client.embeddings.create(model=self._model, input=[formatted])
+        return self._parse_response(resp, 1)[0]
+
+    async def aembed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        client = self._get_async_client()
+        results: list[list[float]] = []
+        for start in range(0, len(texts), self._batch_size):
+            batch = [str(t) for t in texts[start : start + self._batch_size]]
+            resp = await client.embeddings.create(model=self._model, input=batch)
+            results.extend(self._parse_response(resp, len(batch)))
+        return results
+
+    def close(self) -> None:
+        if self._sync_client is not None and hasattr(self._sync_client, "close"):
+            self._sync_client.close()
+            self._sync_client = None
+
+    async def aclose(self) -> None:
+        self.close()
+        if self._async_client is not None and hasattr(self._async_client, "close"):
+            await self._async_client.close()
+            self._async_client = None
+
+
 class PurePythonBM25Retriever(BaseSparseRetriever):
-    """零依赖纯 Python Okapi BM25 检索器（强制在租户+角色授权子集上计算与召回）。"""
+    """零依赖纯 Python Okapi BM25 检索器（线程安全，强制在租户+角色授权子集上计算与召回）。"""
 
     def __init__(self, *, k1: float = 1.5, b: float = 0.75) -> None:
         self.k1 = k1
         self.b = b
+        self._lock = threading.RLock()
         self._chunks: dict[str, KnowledgeChunk] = {}
         self._doc_tokens: dict[str, list[str]] = {}
         self._doc_tf: dict[str, Counter[str]] = {}
 
-    def upsert(self, chunks: Sequence[KnowledgeChunk]) -> int:
-        count = 0
+    def replace_all(self, chunks: Sequence[KnowledgeChunk]) -> int:
+        """原子替换全部内存索引（供服务启动期从数据库真相源全量预热）。"""
+        new_chunks: dict[str, KnowledgeChunk] = {}
+        new_tokens: dict[str, list[str]] = {}
+        new_tf: dict[str, Counter[str]] = {}
         for chunk in chunks:
             tokens = tokenize_text(f"{chunk.title} {chunk.content}")
-            self._chunks[chunk.chunk_id] = chunk
-            self._doc_tokens[chunk.chunk_id] = tokens
-            self._doc_tf[chunk.chunk_id] = Counter(tokens)
-            count += 1
+            new_chunks[chunk.chunk_id] = chunk
+            new_tokens[chunk.chunk_id] = tokens
+            new_tf[chunk.chunk_id] = Counter(tokens)
+        with self._lock:
+            self._chunks = new_chunks
+            self._doc_tokens = new_tokens
+            self._doc_tf = new_tf
+        return len(new_chunks)
+
+    def upsert(self, chunks: Sequence[KnowledgeChunk]) -> int:
+        count = 0
+        with self._lock:
+            for chunk in chunks:
+                tokens = tokenize_text(f"{chunk.title} {chunk.content}")
+                self._chunks[chunk.chunk_id] = chunk
+                self._doc_tokens[chunk.chunk_id] = tokens
+                self._doc_tf[chunk.chunk_id] = Counter(tokens)
+                count += 1
         return count
 
     def delete_by_doc_id(self, tenant_id: str, doc_id: str) -> int:
-        targets = [
-            cid
-            for cid, ch in self._chunks.items()
-            if ch.tenant_id == tenant_id and ch.doc_id == doc_id
-        ]
-        for cid in targets:
-            self._chunks.pop(cid, None)
-            self._doc_tokens.pop(cid, None)
-            self._doc_tf.pop(cid, None)
+        with self._lock:
+            targets = [
+                cid
+                for cid, ch in self._chunks.items()
+                if ch.tenant_id == tenant_id and ch.doc_id == doc_id
+            ]
+            for cid in targets:
+                self._chunks.pop(cid, None)
+                self._doc_tokens.pop(cid, None)
+                self._doc_tf.pop(cid, None)
         return len(targets)
 
-    def search(self, query: str, ctx: RuntimeContext, *, top_k: int = 10) -> list[RetrievalHit]:
+    def chunk_count(self) -> int:
+        with self._lock:
+            return len(self._chunks)
+
+    def search(
+        self,
+        query: str,
+        ctx: RuntimeContext,
+        *,
+        top_k: int = 10,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
         query_terms = tokenize_text(query)
         if not query_terms:
             return []
 
-        # 强制多租户与 RBAC 预过滤：仅在授权文档子集上统计 DF/AvgDL 并打分
-        authorized_ids = [
-            cid for cid, ch in self._chunks.items() if ch.is_accessible_by(ctx)
-        ]
-        n_docs = len(authorized_ids)
-        if n_docs == 0:
-            return []
-
-        avgdl = sum(len(self._doc_tokens[cid]) for cid in authorized_ids) / max(1, n_docs)
-        unique_q = set(query_terms)
-        df: dict[str, int] = {
-            term: sum(1 for cid in authorized_ids if self._doc_tf[cid].get(term, 0) > 0)
-            for term in unique_q
-        }
-
-        scored: list[tuple[float, KnowledgeChunk]] = []
-        for cid in authorized_ids:
-            tf_map = self._doc_tf[cid]
-            dl = len(self._doc_tokens[cid])
-            score = 0.0
-            for term in query_terms:
-                tf = tf_map.get(term, 0)
-                if tf <= 0:
+        allowed_statuses = {s.strip().lower() for s in statuses} if statuses else None
+        with self._lock:
+            # 强制多租户与 RBAC 预过滤：仅在授权文档子集上统计 DF/AvgDL 并打分
+            authorized_ids: list[str] = []
+            for cid, ch in self._chunks.items():
+                if not ch.is_accessible_by(ctx):
                     continue
-                term_df = df.get(term, 0)
-                idf = math.log(((n_docs - term_df + 0.5) / (term_df + 0.5)) + 1.0)
-                denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / max(1.0, avgdl)))
-                score += idf * ((tf * (self.k1 + 1.0)) / max(1e-9, denom))
-            if score > 0.0:
-                scored.append((score, self._chunks[cid]))
+                if kb_id and ch.metadata.get("kb_id") != kb_id:
+                    continue
+                if (
+                    allowed_statuses is not None
+                    and str(ch.metadata.get("status", "")).lower() not in allowed_statuses
+                ):
+                    continue
+                authorized_ids.append(cid)
+
+            n_docs = len(authorized_ids)
+            if n_docs == 0:
+                return []
+
+            avgdl = sum(len(self._doc_tokens[cid]) for cid in authorized_ids) / max(1, n_docs)
+            unique_q = set(query_terms)
+            df: dict[str, int] = {
+                term: sum(1 for cid in authorized_ids if self._doc_tf[cid].get(term, 0) > 0)
+                for term in unique_q
+            }
+
+            scored: list[tuple[float, KnowledgeChunk]] = []
+            for cid in authorized_ids:
+                tf_map = self._doc_tf[cid]
+                dl = len(self._doc_tokens[cid])
+                score = 0.0
+                for term in query_terms:
+                    tf = tf_map.get(term, 0)
+                    if tf <= 0:
+                        continue
+                    term_df = df.get(term, 0)
+                    idf = math.log(((n_docs - term_df + 0.5) / (term_df + 0.5)) + 1.0)
+                    denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / max(1.0, avgdl)))
+                    score += idf * ((tf * (self.k1 + 1.0)) / max(1e-9, denom))
+                if score > 0.0:
+                    scored.append((score, self._chunks[cid]))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         hits: list[RetrievalHit] = []
@@ -210,6 +480,7 @@ class PurePythonBM25Retriever(BaseSparseRetriever):
                     title=ch.title,
                     source=ch.source,
                     score=score,
+                    bm25_score=score,
                     snippet=ch.content,
                     tenant_id=ch.tenant_id,
                     allowed_roles=list(ch.allowed_roles),
@@ -236,6 +507,22 @@ class InMemoryVectorRetriever(BaseDenseRetriever):
             count += 1
         return count
 
+    def upsert_with_vectors(
+        self,
+        chunks: Sequence[KnowledgeChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> int:
+        if len(chunks) != len(vectors):
+            raise ValueError("chunks 与 vectors 数量不一致。")
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            if len(vec) != self.embedder.dims:
+                raise EmbeddingDimensionMismatchError(
+                    f"向量维度 {len(vec)} 与当前期望维度 {self.embedder.dims} 不一致。"
+                )
+            self._chunks[chunk.chunk_id] = chunk
+            self._vectors[chunk.chunk_id] = list(vec)
+        return len(chunks)
+
     def delete_by_doc_id(self, tenant_id: str, doc_id: str) -> int:
         targets = [
             cid
@@ -247,17 +534,34 @@ class InMemoryVectorRetriever(BaseDenseRetriever):
             self._vectors.pop(cid, None)
         return len(targets)
 
-    def search(self, query: str, ctx: RuntimeContext, *, top_k: int = 10) -> list[RetrievalHit]:
-        q_vec = self.embedder.embed(query)
-        if not any(q_vec):
+    def search_by_vector(
+        self,
+        query_vector: Sequence[float],
+        ctx: RuntimeContext,
+        *,
+        top_k: int = 10,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
+        if len(query_vector) != self.embedder.dims:
+            raise EmbeddingDimensionMismatchError(
+                f"查询向量维度 {len(query_vector)} 与当前期望维度 {self.embedder.dims} 不一致。"
+            )
+        if not any(query_vector):
             return []
-
+        allowed_statuses = {s.strip().lower() for s in statuses} if statuses else None
         scored: list[tuple[float, KnowledgeChunk]] = []
         for cid, chunk in self._chunks.items():
-            # 强制多租户与 RBAC 预过滤
             if not chunk.is_accessible_by(ctx):
                 continue
-            sim = _cosine_similarity(q_vec, self._vectors[cid])
+            if kb_id and chunk.metadata.get("kb_id") != kb_id:
+                continue
+            if (
+                allowed_statuses is not None
+                and str(chunk.metadata.get("status", "")).lower() not in allowed_statuses
+            ):
+                continue
+            sim = _cosine_similarity(query_vector, self._vectors[cid])
             if sim > 0.0:
                 scored.append((sim, chunk))
 
@@ -271,6 +575,7 @@ class InMemoryVectorRetriever(BaseDenseRetriever):
                     title=ch.title,
                     source=ch.source,
                     score=sim,
+                    vector_score=sim,
                     snippet=ch.content,
                     tenant_id=ch.tenant_id,
                     allowed_roles=list(ch.allowed_roles),
@@ -279,6 +584,18 @@ class InMemoryVectorRetriever(BaseDenseRetriever):
                 )
             )
         return hits
+
+    def search(
+        self,
+        query: str,
+        ctx: RuntimeContext,
+        *,
+        top_k: int = 10,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
+        q_vec = self.embedder.embed_query(query)
+        return self.search_by_vector(q_vec, ctx, top_k=top_k, kb_id=kb_id, statuses=statuses)
 
 
 class LexicalOverlapReranker(BaseReranker):
@@ -341,10 +658,12 @@ class QdrantRetriever(BaseDenseRetriever):
         path: str | Path | None = None,
         collection_name: str = "agent_knowledge_base",
         embedder: BaseEmbeddingProvider | None = None,
+        extra_payload_index_fields: Sequence[str] = (),
+        client: Any = None,
     ) -> None:
         cleaned_path = str(path).strip() if path is not None else ""
         cleaned_url = (url or "").strip()
-        if not cleaned_path and not cleaned_url:
+        if client is None and not cleaned_path and not cleaned_url:
             raise ValueError("QdrantRetriever 必须提供 url（远程模式）或 path（本地嵌入式模式）。")
 
         try:
@@ -356,12 +675,18 @@ class QdrantRetriever(BaseDenseRetriever):
         self._models = models_mod
         self.collection_name = collection_name
         self.embedder = embedder or HashingEmbeddingProvider()
+        self.extra_payload_index_fields = tuple(
+            dict.fromkeys(f.strip() for f in extra_payload_index_fields if f and f.strip())
+        )
         self.mode: str = "local_path" if cleaned_path else "remote_url"
+        self._owns_client = client is None
 
-        if cleaned_path:
+        if client is not None:
+            self._client = client
+        elif cleaned_path:
             local_dir = Path(cleaned_path)
             local_dir.mkdir(parents=True, exist_ok=True)
-            self._client: Any = qdrant_mod.QdrantClient(path=str(local_dir))
+            self._client = qdrant_mod.QdrantClient(path=str(local_dir))
         else:
             client_kwargs: dict[str, Any] = {"url": cleaned_url}
             if api_key and api_key.strip():
@@ -376,18 +701,44 @@ class QdrantRetriever(BaseDenseRetriever):
         config: RAGConfig,
         *,
         embedder: BaseEmbeddingProvider | None = None,
+        collection_name: str | None = None,
+        extra_payload_index_fields: Sequence[str] = (),
+        client: Any = None,
     ) -> QdrantRetriever:
         resolved_path = config.resolved_qdrant_path
         return cls(
             url=None if resolved_path is not None else config.qdrant_url,
             api_key=config.qdrant_api_key or None,
             path=resolved_path,
-            collection_name=config.qdrant_collection,
+            collection_name=collection_name or config.qdrant_collection,
             embedder=embedder,
+            extra_payload_index_fields=extra_payload_index_fields,
+            client=client,
         )
 
+    def _extract_collection_vector_size(self) -> int | None:
+        if not hasattr(self._client, "get_collection"):
+            return None
+        info = self._client.get_collection(self.collection_name)
+        config = getattr(info, "config", None)
+        params = getattr(config, "params", None)
+        vectors = getattr(params, "vectors", None)
+        if vectors is None:
+            return None
+        size = getattr(vectors, "size", None)
+        if isinstance(size, int):
+            return size
+        if isinstance(vectors, dict):
+            if "size" in vectors and isinstance(vectors["size"], int):
+                return vectors["size"]
+            for value in vectors.values():
+                nested = getattr(value, "size", None)
+                if isinstance(nested, int):
+                    return nested
+        return None
+
     def ensure_collection_and_indexes(self) -> None:
-        """幂等初始化 Qdrant Collection 与 tenant_id / allowed_roles KEYWORD Payload 索引。"""
+        """幂等初始化 Qdrant Collection、强校验向量维度一致性并建立 KEYWORD Payload 索引。"""
         if not self._client.collection_exists(self.collection_name):
             self._client.create_collection(
                 collection_name=self.collection_name,
@@ -396,13 +747,24 @@ class QdrantRetriever(BaseDenseRetriever):
                     distance=self._models.Distance.COSINE,
                 ),
             )
+        else:
+            existing_size = self._extract_collection_vector_size()
+            if existing_size is not None and existing_size != self.embedder.dims:
+                raise EmbeddingDimensionMismatchError(
+                    f"Qdrant Collection '{self.collection_name}' 已有向量维度为 {existing_size}，"
+                    f"与当前 Embedding 维度 {self.embedder.dims} 不一致，已拒绝混写。"
+                    "请更换新的 QDRANT_COLLECTION 或显式迁移后重试。"
+                )
 
         if not hasattr(self._client, "create_payload_index"):
             return
 
         payload_schema = getattr(self._models, "PayloadSchemaType", None)
         keyword_schema = getattr(payload_schema, "KEYWORD", "keyword")
-        for field_name in self.PAYLOAD_INDEX_FIELDS:
+        index_fields = list(
+            dict.fromkeys([*self.PAYLOAD_INDEX_FIELDS, *self.extra_payload_index_fields])
+        )
+        for field_name in index_fields:
             try:
                 self._client.create_payload_index(
                     collection_name=self.collection_name,
@@ -423,54 +785,137 @@ class QdrantRetriever(BaseDenseRetriever):
                         exc,
                     )
 
-    def build_search_filter(self, ctx: RuntimeContext) -> Any:
-        """构造强制隔离 tenant_id 与 allowed_roles 的 Qdrant Filter 对象。"""
+    def build_search_filter(
+        self,
+        ctx: RuntimeContext,
+        *,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> Any:
+        """构造强制隔离 tenant_id 与 allowed_roles（及可选 kb_id / status）的 Qdrant Filter 对象。"""
         tenant_id = ctx.tenant_id.strip()
         if not tenant_id:
             raise ValueError("RuntimeContext.tenant_id 不能为空，禁止无租户过滤检索 Qdrant。")
 
         allowed_role_values = ["*", *list(ctx.roles)]
-        return self._models.Filter(
-            must=[
+        must_conditions = [
+            self._models.FieldCondition(
+                key="tenant_id",
+                match=self._models.MatchValue(value=tenant_id),
+            ),
+            self._models.FieldCondition(
+                key="allowed_roles",
+                match=self._models.MatchAny(any=allowed_role_values),
+            ),
+        ]
+        if kb_id and kb_id.strip():
+            must_conditions.append(
                 self._models.FieldCondition(
-                    key="tenant_id",
-                    match=self._models.MatchValue(value=tenant_id),
-                ),
-                self._models.FieldCondition(
-                    key="allowed_roles",
-                    match=self._models.MatchAny(any=allowed_role_values),
-                ),
-            ]
-        )
+                    key="kb_id",
+                    match=self._models.MatchValue(value=kb_id.strip()),
+                )
+            )
+        if statuses:
+            cleaned_statuses = [s.strip().lower() for s in statuses if s and s.strip()]
+            if cleaned_statuses:
+                must_conditions.append(
+                    self._models.FieldCondition(
+                        key="status",
+                        match=self._models.MatchAny(any=cleaned_statuses),
+                    )
+                )
+        return self._models.Filter(must=must_conditions)
 
     @staticmethod
     def _point_id(chunk_id: str) -> str:
         digest = hashlib.md5(chunk_id.encode("utf-8"), usedforsecurity=False).hexdigest()
         return f"{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
 
-    def upsert(self, chunks: Sequence[KnowledgeChunk]) -> int:
+    def upsert_with_vectors(
+        self,
+        chunks: Sequence[KnowledgeChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> int:
+        if len(chunks) != len(vectors):
+            raise ValueError("chunks 与 vectors 数量不一致。")
         points = []
-        for ch in chunks:
+        for ch, raw_vec in zip(chunks, vectors, strict=True):
+            vec = [float(x) for x in raw_vec]
+            if len(vec) != self.embedder.dims:
+                raise EmbeddingDimensionMismatchError(
+                    f"向量维度 {len(vec)} 与 Qdrant Collection '{self.collection_name}' "
+                    f"期望维度 {self.embedder.dims} 不一致，已拒绝写入。"
+                )
             roles_payload = list(ch.allowed_roles) if ch.allowed_roles else ["*"]
+            payload: dict[str, Any] = {
+                "doc_id": ch.doc_id,
+                "chunk_id": ch.chunk_id,
+                "tenant_id": ch.tenant_id,
+                "allowed_roles": roles_payload,
+                "title": ch.title,
+                "content": ch.content,
+                "source": ch.source,
+                "metadata": ch.metadata,
+            }
+            if ch.metadata.get("kb_id"):
+                payload["kb_id"] = str(ch.metadata["kb_id"])
+            if ch.metadata.get("status"):
+                payload["status"] = str(ch.metadata["status"]).lower()
             points.append(
                 self._models.PointStruct(
                     id=self._point_id(ch.chunk_id),
-                    vector=self.embedder.embed(f"{ch.title}\n{ch.content}"),
-                    payload={
-                        "doc_id": ch.doc_id,
-                        "chunk_id": ch.chunk_id,
-                        "tenant_id": ch.tenant_id,
-                        "allowed_roles": roles_payload,
-                        "title": ch.title,
-                        "content": ch.content,
-                        "source": ch.source,
-                        "metadata": ch.metadata,
-                    },
+                    vector=vec,
+                    payload=payload,
                 )
             )
         if points:
             self._client.upsert(collection_name=self.collection_name, points=points)
         return len(points)
+
+    def upsert(self, chunks: Sequence[KnowledgeChunk]) -> int:
+        if not chunks:
+            return 0
+        texts = [f"{ch.title}\n{ch.content}" for ch in chunks]
+        vectors = self.embedder.embed_documents(texts)
+        return self.upsert_with_vectors(chunks, vectors)
+
+    def get_vectors_by_doc_id(self, tenant_id: str, doc_id: str) -> dict[str, list[float]]:
+        """读取指定文档在当前 Collection 的已有向量（供发布阶段从 staging 复用）。"""
+        if not hasattr(self._client, "scroll"):
+            return {}
+        flt = self._models.Filter(
+            must=[
+                self._models.FieldCondition(
+                    key="tenant_id",
+                    match=self._models.MatchValue(value=tenant_id),
+                ),
+                self._models.FieldCondition(
+                    key="doc_id",
+                    match=self._models.MatchValue(value=doc_id),
+                ),
+            ]
+        )
+        found: dict[str, list[float]] = {}
+        offset: Any = None
+        while True:
+            points, next_offset = self._client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=flt,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            for pt in points:
+                payload = dict(getattr(pt, "payload", None) or {})
+                cid = str(payload.get("chunk_id", ""))
+                vec = getattr(pt, "vector", None)
+                if cid and isinstance(vec, list):
+                    found[cid] = [float(x) for x in vec]
+            if next_offset is None or not points:
+                break
+            offset = next_offset
+        return found
 
     def delete_by_doc_id(self, tenant_id: str, doc_id: str) -> int:
         flt = self._models.Filter(
@@ -491,24 +936,40 @@ class QdrantRetriever(BaseDenseRetriever):
         )
         return 1
 
-    def search(self, query: str, ctx: RuntimeContext, *, top_k: int = 10) -> list[RetrievalHit]:
-        flt = self.build_search_filter(ctx)
+    def search_by_vector(
+        self,
+        query_vector: Sequence[float],
+        ctx: RuntimeContext,
+        *,
+        top_k: int = 10,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
+        vec = [float(x) for x in query_vector]
+        if len(vec) != self.embedder.dims:
+            raise EmbeddingDimensionMismatchError(
+                f"查询向量维度 {len(vec)} 与 Qdrant Collection '{self.collection_name}' "
+                f"期望维度 {self.embedder.dims} 不一致。"
+            )
+        flt = self.build_search_filter(ctx, kb_id=kb_id, statuses=statuses)
         response = self._client.query_points(
             collection_name=self.collection_name,
-            query=self.embedder.embed(query),
+            query=vec,
             query_filter=flt,
             limit=max(1, top_k),
         )
         hits: list[RetrievalHit] = []
         for rank, point in enumerate(getattr(response, "points", []), start=1):
             payload = dict(point.payload or {})
+            vec_score = float(point.score or 0.0)
             hits.append(
                 RetrievalHit(
                     doc_id=str(payload.get("doc_id", "")),
                     chunk_id=str(payload.get("chunk_id", "")),
                     title=str(payload.get("title", "")),
                     source=str(payload.get("source", "")),
-                    score=float(point.score or 0.0),
+                    score=vec_score,
+                    vector_score=vec_score,
                     snippet=str(payload.get("content", "")),
                     tenant_id=str(payload.get("tenant_id", "")),
                     allowed_roles=list(payload.get("allowed_roles", [])),
@@ -518,8 +979,26 @@ class QdrantRetriever(BaseDenseRetriever):
             )
         return hits
 
+    def search(
+        self,
+        query: str,
+        ctx: RuntimeContext,
+        *,
+        top_k: int = 10,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
+        query_vector = self.embedder.embed_query(query)
+        return self.search_by_vector(
+            query_vector,
+            ctx,
+            top_k=top_k,
+            kb_id=kb_id,
+            statuses=statuses,
+        )
+
     def close(self) -> None:
-        if hasattr(self._client, "close"):
+        if self._owns_client and hasattr(self._client, "close"):
             self._client.close()
 
 

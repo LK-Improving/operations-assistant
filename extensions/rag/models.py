@@ -21,6 +21,18 @@ class RAGDependencyError(ModuleNotFoundError):
         )
 
 
+class EmbeddingConfigError(RuntimeError):
+    """真实语义 Embedding 配置缺失或非法。"""
+
+
+class EmbeddingDimensionMismatchError(RuntimeError):
+    """Embedding 向量维度与已有 Qdrant Collection 或元数据不一致。"""
+
+
+class EmbeddingModelMismatchError(RuntimeError):
+    """Embedding 模型标识与知识库既有索引元数据不一致。"""
+
+
 class RAGConfig(BaseModel):
     """extensions/rag 独立配置（按需从环境变量读取，裁剪目录不污染 config/settings.py）。"""
 
@@ -35,11 +47,25 @@ class RAGConfig(BaseModel):
         default="agent_knowledge_base",
         pattern=r"^[a-zA-Z0-9_-]{1,128}$",
     )
+    qdrant_staging_collection: str = Field(
+        default="",
+        description="留空时默认为 <qdrant_collection>_staging，物理隔离 indexed 预览向量",
+    )
     fallback_to_memory: bool = Field(
         default=False,
         description="true 时若未安装 qdrant-client 自动降级为纯 Python 内存检索并打印告警",
     )
-    embedding_dims: int = Field(default=128, ge=16, le=4096)
+    embedding_provider: Literal["hashing", "openai_compatible"] = Field(default="hashing")
+    embedding_base_url: str = Field(default="")
+    embedding_model: str = Field(default="")
+    embedding_api_key: str = Field(default="")
+    embedding_dims: int = Field(default=128, ge=16, le=8192)
+    embedding_query_instruction: str = Field(
+        default="",
+        description="可选 query 侧指令前缀（如 Qwen3-Embedding 的 Instruct 任务描述）；文档入库不附加",
+    )
+    embedding_batch_size: int = Field(default=16, ge=1, le=256)
+    embedding_timeout_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
     rrf_k: int = Field(default=60, ge=1, le=200)
     bm25_weight: float = Field(default=1.0, ge=0.0)
     vector_weight: float = Field(default=1.0, ge=0.0)
@@ -48,6 +74,11 @@ class RAGConfig(BaseModel):
     hard_max_top_k: int = Field(default=10, ge=1, le=50)
     max_snippet_chars: int = Field(default=500, ge=50, le=4000)
     max_total_chars: int = Field(default=3000, ge=200, le=20000)
+
+    @property
+    def resolved_staging_collection(self) -> str:
+        custom = self.qdrant_staging_collection.strip()
+        return custom or f"{self.qdrant_collection}_staging"
 
     @model_validator(mode="after")
     def _validate_qdrant_endpoint(self) -> RAGConfig:
@@ -87,13 +118,33 @@ class RAGConfig(BaseModel):
             "QDRANT_COLLECTION",
             os.getenv("RAG_QDRANT_COLLECTION", "agent_knowledge_base"),
         )
+        emb_base_url = os.getenv("EMBEDDING_BASE_URL", "").strip()
+        emb_model = os.getenv("EMBEDDING_MODEL", "").strip()
+        raw_emb_provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+        if raw_emb_provider == "openai_compatible" or (
+            not raw_emb_provider and (emb_base_url or emb_model)
+        ):
+            emb_provider: Literal["hashing", "openai_compatible"] = "openai_compatible"
+        else:
+            emb_provider = "hashing"
+        raw_dims = os.getenv("EMBEDDING_DIMS", os.getenv("RAG_EMBEDDING_DIMS", "")).strip()
+        emb_dims = int(raw_dims) if raw_dims else (1024 if emb_provider == "openai_compatible" else 128)
         return cls(
             backend=backend,
             qdrant_url=qdrant_url.strip(),
             qdrant_api_key=os.getenv("QDRANT_API_KEY", "").strip(),
             qdrant_path=os.getenv("QDRANT_PATH", "").strip(),
             qdrant_collection=qdrant_collection.strip() or "agent_knowledge_base",
+            qdrant_staging_collection=os.getenv("QDRANT_STAGING_COLLECTION", "").strip(),
             fallback_to_memory=fallback_to_memory,
+            embedding_provider=emb_provider,
+            embedding_base_url=emb_base_url,
+            embedding_model=emb_model,
+            embedding_api_key=os.getenv("EMBEDDING_API_KEY", "").strip(),
+            embedding_dims=emb_dims,
+            embedding_query_instruction=os.getenv("EMBEDDING_QUERY_INSTRUCTION", "").strip(),
+            embedding_batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "16")),
+            embedding_timeout_seconds=float(os.getenv("EMBEDDING_TIMEOUT_SECONDS", "60.0")),
             rerank_enabled=rerank_enabled,
             default_top_k=int(os.getenv("RAG_DEFAULT_TOP_K", "5")),
             hard_max_top_k=int(os.getenv("RAG_HARD_MAX_TOP_K", "10")),
@@ -157,6 +208,9 @@ class RetrievalHit(BaseModel):
     allowed_roles: list[str] = Field(default_factory=list)
     bm25_rank: int | None = None
     vector_rank: int | None = None
+    bm25_score: float | None = None
+    vector_score: float | None = None
+    fused_score: float | None = None
     rerank_score: float | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 

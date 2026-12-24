@@ -130,7 +130,7 @@ def _tool(name: str, payload: dict | str) -> dict[str, str]:
 def _metrics(day: str, *, change: float) -> dict:
     visitors, buyers, gmv = (15000, 675, 121500) if day == "今天" else (12000, 600, 108000)
     return {
-        "source": "本地模拟数据",
+        "source": "PostgreSQL",
         "day": day,
         "visitors": visitors,
         "paying_buyers": buyers,
@@ -143,7 +143,7 @@ def _metrics(day: str, *, change: float) -> dict:
 
 def _channel(day: str) -> dict:
     rows = SNAPSHOT_TODAY if day == "今天" else SNAPSHOT_YESTERDAY
-    return {"source": "本地模拟数据", "day": day, **rows, "visitors": 1, "paying_buyers": 1}
+    return {"source": "PostgreSQL", "day": day, **rows, "visitors": 1, "paying_buyers": 1}
 
 
 def test_incomplete_or_failed_turn_does_not_keep_success() -> None:

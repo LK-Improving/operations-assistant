@@ -26,7 +26,25 @@ class IdentityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        provider = scope["app"].state.container.identity_provider
+        container = scope["app"].state.container
+        if (
+            container.settings.auth_dev_login_enabled
+            and container.settings.app_env in {"dev", "test"}
+            and scope["method"] == "POST"
+            and scope["path"] == "/api/v1/auth/login"
+        ):
+            peer = scope.get("client")
+            if peer and peer[0] in {"127.0.0.1", "::1"}:
+                await self.app(scope, receive, send)
+                return
+            await JSONResponse(
+                {"error": "UNAUTHENTICATED", "message": "本地开发登录仅允许回环地址访问"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )(scope, receive, send)
+            return
+
+        provider = container.identity_provider
         if provider is None:
             await JSONResponse({"error": "AUTH_UNAVAILABLE"}, status_code=503)(scope, receive, send)
             return

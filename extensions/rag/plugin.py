@@ -10,10 +10,13 @@ from core.registry import ToolRegistry
 from extensions.loader import ExtensionContext
 from extensions.rag.engines import (
     BaseDenseRetriever,
+    BaseEmbeddingProvider,
     BaseReranker,
+    BaseSparseRetriever,
     HashingEmbeddingProvider,
     InMemoryVectorRetriever,
     LexicalOverlapReranker,
+    OpenAICompatibleEmbeddingProvider,
     PurePythonBM25Retriever,
     QdrantRetriever,
 )
@@ -30,15 +33,26 @@ def create_rag_pipeline(
     config: RAGConfig | None = None,
     *,
     reranker: BaseReranker | None = None,
+    embedder: BaseEmbeddingProvider | None = None,
+    sparse_retriever: BaseSparseRetriever | None = None,
+    dense_retriever: BaseDenseRetriever | None = None,
 ) -> HybridRAGPipeline:
     """根据配置构建混合检索管线（默认纯 Python 零重依赖；backend=qdrant 时启用真实向量库）。"""
     effective = config or RAGConfig.from_env()
-    embedder = HashingEmbeddingProvider(dims=effective.embedding_dims)
+    effective_embedder: BaseEmbeddingProvider
+    if embedder is not None:
+        effective_embedder = embedder
+    elif effective.embedding_provider == "openai_compatible":
+        effective_embedder = OpenAICompatibleEmbeddingProvider.from_config(effective)
+    else:
+        effective_embedder = HashingEmbeddingProvider(dims=effective.embedding_dims)
 
-    dense_retriever: BaseDenseRetriever
-    if effective.backend == "qdrant":
+    resolved_dense: BaseDenseRetriever
+    if dense_retriever is not None:
+        resolved_dense = dense_retriever
+    elif effective.backend == "qdrant":
         try:
-            dense_retriever = QdrantRetriever.from_config(effective, embedder=embedder)
+            resolved_dense = QdrantRetriever.from_config(effective, embedder=effective_embedder)
         except RAGDependencyError:
             if not effective.fallback_to_memory:
                 raise
@@ -46,17 +60,17 @@ def create_rag_pipeline(
                 "RAG_BACKEND=qdrant 但未安装可选依赖 `qdrant-client`（请执行 `uv sync --extra rag`），"
                 "由于 RAG_FALLBACK_TO_MEMORY=true，已优雅降级为纯 Python 内存检索。"
             )
-            dense_retriever = InMemoryVectorRetriever(embedder=embedder)
+            resolved_dense = InMemoryVectorRetriever(embedder=effective_embedder)
     else:
-        dense_retriever = InMemoryVectorRetriever(embedder=embedder)
+        resolved_dense = InMemoryVectorRetriever(embedder=effective_embedder)
 
     effective_reranker = reranker
     if effective_reranker is None and effective.rerank_enabled:
         effective_reranker = LexicalOverlapReranker()
 
     return HybridRAGPipeline(
-        sparse_retriever=PurePythonBM25Retriever(),
-        dense_retriever=dense_retriever,
+        sparse_retriever=sparse_retriever or PurePythonBM25Retriever(),
+        dense_retriever=resolved_dense,
         reranker=effective_reranker,
         config=effective,
     )

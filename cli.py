@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from rich.console import Console
@@ -356,6 +357,8 @@ def _render_event(
             sys.stdout.write("\n")
             sys.stdout.flush()
             stream_state["streaming_text"] = False
+        if data.get("replaced"):
+            console.print(f"[bold yellow]Assistant (已校验替换)>[/] {escape(str(data.get('content', '')))}")
     elif et == EventType.ERROR:
         if stream_state["streaming_text"]:
             sys.stdout.write("\n")
@@ -409,6 +412,50 @@ async def main() -> None:
             )
             await extension_manager.startup()
 
+    # 默认以低权限身份启动（来自 .env 或默认 local_guest / guest）
+    ctx = RuntimeContext(
+        user_id=settings.engine_default_user_id,
+        roles=tuple(settings.default_roles_list),
+    )
+
+    from domain.db import create_domain_db_resources
+    from domain.metrics.service import MetricsService
+    from domain.tools.metrics import register_metrics_tools
+
+    domain_db: Any = None
+    registered_metrics_tools: tuple[str, ...] = ()
+    if args.mock:
+        mock_settings = settings.model_copy(update={"database_url": "sqlite+aiosqlite:///:memory:"})
+        domain_db = create_domain_db_resources(mock_settings)
+        await domain_db.create_tables_for_tests()
+        metrics_service = MetricsService(
+            domain_db,
+            app_env=settings.app_env,
+            llm_mock_mode=True,
+            rag_enabled="rag" in settings.enabled_extensions_list,
+        )
+        sample_csv = Path(__file__).resolve().parent / "scripts" / "samples" / "ops_metrics_30d.csv"
+        if sample_csv.exists():
+            await metrics_service.import_csv_file(
+                tenant_id=ctx.tenant_id,
+                ingested_by="cli-mock",
+                csv_path=sample_csv,
+                data_source_label="演示样本 (CLI --mock)",
+            )
+            console.print(
+                "[bold yellow]注意：--mock 模式已向临时内存 SQLite 导入演示样本 "
+                f"(ops_metrics_30d.csv -> tenant_id={ctx.tenant_id})，仅供本地演练。[/]"
+            )
+    else:
+        domain_db = create_domain_db_resources(settings)
+        metrics_service = MetricsService(
+            domain_db,
+            app_env=settings.app_env,
+            llm_mock_mode=mock_mode,
+            rag_enabled="rag" in settings.enabled_extensions_list,
+        )
+    registered_metrics_tools = register_metrics_tools(registry, metrics_service)
+
     try:
         assembly = build_business_assembly(mock_mode=mock_mode)
         llm = LLMClient.from_settings(
@@ -433,11 +480,6 @@ async def main() -> None:
             ),
         )
 
-        # 默认以低权限身份启动（来自 .env 或默认 local_guest / guest）
-        ctx = RuntimeContext(
-            user_id=settings.engine_default_user_id,
-            roles=tuple(settings.default_roles_list),
-        )
         state = AgentState()
 
         _print_banner(console, settings, ctx, mock_mode=mock_mode, max_steps=max_steps)
@@ -538,6 +580,10 @@ async def main() -> None:
                 _render_event(console, event, stream_state, raw_events=args.raw_events)
 
     finally:
+        for tool_name in registered_metrics_tools:
+            registry.unregister_tool(tool_name)
+        if domain_db is not None:
+            await domain_db.dispose()
         if extension_manager is not None:
             await extension_manager.shutdown()
 

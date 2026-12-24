@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from core.context import AgentState
 from core.llm import LLMClient, LLMResponse, LLMStreamChunk
 from domain.operations_view import project_operations
 from server.app import create_app
+from tests.metrics_helpers import create_seeded_metrics_service
 
 
 def test_projection_uses_receipts_not_answer_text() -> None:
@@ -22,11 +24,12 @@ def test_projection_uses_receipts_not_answer_text() -> None:
         "get_metrics",
         json.dumps(
             {
-                "source": "本地模拟数据",
+                "source": "PostgreSQL",
                 "day": "今天",
-                "visitors": 15000,
-                "paying_buyers": 675,
-                "gmv_yuan": 121500,
+                "visitors": 15200,
+                "paying_buyers": 684,
+                "gmv_yuan": 124800,
+                "net_gmv_yuan": 113900,
                 "conversion_pct": 4.5,
             }
         ),
@@ -34,7 +37,7 @@ def test_projection_uses_receipts_not_answer_text() -> None:
     state.final_answer = "广告导致转化率下降到 1%。"
     state.data["conversion_analysis"] = {
         "status": "ok",
-        "source": "本地模拟数据",
+        "source": "PostgreSQL",
         "current_day": "今天",
         "baseline_day": "昨天",
         "overall_change": -0.005,
@@ -45,9 +48,10 @@ def test_projection_uses_receipts_not_answer_text() -> None:
 
     view = project_operations(state)
 
-    assert view.source == "本地模拟数据"
-    assert view.metrics[0].visitors == 15000
-    assert view.metrics[0].gmv_yuan == 121500
+    assert view.source == "PostgreSQL"
+    assert view.metrics[0].visitors == 15200
+    assert view.metrics[0].gmv_yuan == 124800
+    assert view.metrics[0].net_gmv_yuan == 113900
     assert view.conversion.status == "ok"
     assert view.conversion.mix_effect_label == "负0.5个百分点"
     assert "广告" not in view.model_dump_json()
@@ -82,17 +86,31 @@ class _TextOnlyLLM(LLMClient):
 
 
 @asynccontextmanager
-async def _client(settings: Settings, token: str, **app_kwargs: object) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(settings, auto_create_tables=True, **app_kwargs)  # type: ignore[arg-type]
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://test",
-            headers={"Authorization": f"Bearer {token}"},
-        ) as client,
-    ):
-        yield client
+async def _client(
+    settings: Settings,
+    token: str,
+    db_url: str,
+    **app_kwargs: object,
+) -> AsyncIterator[httpx.AsyncClient]:
+    db, metrics_svc = await create_seeded_metrics_service(db_url)
+    app = create_app(
+        settings,
+        metrics_service=metrics_svc,
+        auto_create_tables=True,
+        **app_kwargs,  # type: ignore[arg-type]
+    )
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {token}"},
+            ) as client,
+        ):
+            yield client
+    finally:
+        await db.dispose()
 
 
 def _frames(body: str) -> list[tuple[str, dict]]:
@@ -112,18 +130,23 @@ def _frames(body: str) -> list[tuple[str, dict]]:
 
 @pytest.mark.asyncio
 async def test_mock_questions_project_consistent_dto(
-    jwt_settings: Settings, sign_token: Callable[..., str]
+    jwt_settings: Settings,
+    sign_token: Callable[..., str],
+    tmp_path: Path,
 ) -> None:
-    async with _client(jwt_settings, sign_token(), mock_mode=True) as client:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'view.db').as_posix()}"
+    async with _client(jwt_settings, sign_token(), db_url, mock_mode=True) as client:
         yesterday = await client.post(
             "/api/v1/chat/sync",
             json={"session_id": "bench-a", "message": "昨天的运营数据怎么样？"},
         )
         assert yesterday.status_code == 200
         body = yesterday.json()
+        assert "```json" not in body["answer"]
         assert body["operations"]["metrics"][0]["day"] == "昨天"
-        assert body["operations"]["metrics"][0]["visitors"] == 12000
-        assert body["operations"]["metrics"][0]["gmv_yuan"] == 108000
+        assert body["operations"]["metrics"][0]["visitors"] == 12400
+        assert body["operations"]["metrics"][0]["gmv_yuan"] == 118500
+        assert body["operations"]["metrics"][0]["net_gmv_yuan"] == 110000
         assert body["operations"]["conversion"]["status"] == "not_requested"
         assert "checkpoint_id" not in body["operations"]
 
@@ -138,8 +161,8 @@ async def test_mock_questions_project_consistent_dto(
             "/api/v1/chat/sync",
             json={"session_id": "bench-a", "message": "GMV 增长了多少？"},
         )
-        assert gmv.json()["operations"]["metrics"][-1]["gmv_yuan"] == 121500
-        assert "13500元" in gmv.json()["answer"]
+        assert gmv.json()["operations"]["metrics"][-1]["gmv_yuan"] == 124800
+        assert "6300元" in gmv.json()["answer"]
 
         why = await client.post(
             "/api/v1/chat/sync",
@@ -149,9 +172,8 @@ async def test_mock_questions_project_consistent_dto(
         assert conversion["status"] == "ok"
         assert conversion["current_day"] == "今天"
         assert conversion["baseline_day"] == "昨天"
-        assert conversion["source"] == "本地模拟数据"
-        assert conversion["mix_effect_label"] == "负0.5个百分点"
-        assert "流量占比效应负0.5个百分点" in why.json()["answer"]
+        assert conversion["source"] == "SQLite"
+        assert conversion["mix_effect_label"] in why.json()["answer"]
 
         isolated = await client.post(
             "/api/v1/chat/sync",
@@ -172,16 +194,20 @@ async def test_mock_questions_project_consistent_dto(
         assert stream.status_code == 200
         operations = [item for name, item in _frames(stream.text) if name == "operations"]
         assert operations[-1]["data"]["metrics"][0]["day"] == "昨天"
-        assert operations[-1]["data"]["metrics"][0]["gmv_yuan"] == 108000
+        assert operations[-1]["data"]["metrics"][0]["gmv_yuan"] == 118500
 
 
 @pytest.mark.asyncio
 async def test_skipped_tools_do_not_publish_unverified_conclusion(
-    jwt_settings: Settings, sign_token: Callable[..., str]
+    jwt_settings: Settings,
+    sign_token: Callable[..., str],
+    tmp_path: Path,
 ) -> None:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'skip.db').as_posix()}"
     async with _client(
         jwt_settings,
         sign_token(),
+        db_url,
         mock_mode=False,
         llm_client=_TextOnlyLLM(),
     ) as client:

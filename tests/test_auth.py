@@ -160,7 +160,14 @@ async def test_all_operations_require_auth_before_locks_and_body(
                 continue
             for method, operation in methods.items():
                 assert operation["security"] and "401" in operation["responses"]
-                url = path.format(session_id="s1", attachment_id="a1")
+                url = path.format(
+                    session_id="s1",
+                    attachment_id="a1",
+                    kb_id="kb1",
+                    doc_id="doc1",
+                    report_id="r1",
+                    approval_id="a1",
+                )
                 response = await client.request(
                     method, url, headers=SPOOFED, json={"session_id": "s1"}
                 )
@@ -231,3 +238,137 @@ async def test_missing_lifespan_fails_closed(jwt_settings: Settings) -> None:
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         assert (await client.get("/api/v1/sessions/s1")).status_code == 503
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"app_env": "prod", "auth_dev_login_enabled": True},
+        {"app_env": "staging", "auth_dev_login_enabled": True},
+        {
+            "app_env": "dev",
+            "auth_mode": "mock",
+            "auth_mock_token": SecretStr(secrets.token_urlsafe()),
+            "auth_dev_login_enabled": True,
+        },
+        {
+            "app_env": "dev",
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "dev-admin",
+            "auth_dev_login_password": SecretStr(""),
+        },
+        {
+            "app_env": "dev",
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "dev-admin",
+            "auth_dev_login_password": SecretStr("secret-pw"),
+            "auth_jwt_private_key_path": "missing-private-key.pem",
+        },
+        {
+            "app_env": "dev",
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "dev-admin",
+            "auth_dev_login_password": SecretStr("secret-pw"),
+            "auth_dev_login_roles": "superadmin",
+        },
+    ],
+)
+async def test_dev_login_invalid_config_prevents_startup(
+    jwt_settings: Settings, changes: dict
+) -> None:
+    app = create_app(jwt_settings.model_copy(update=changes))
+    store = app.state.container.checkpoint_store
+    store.initialize = AsyncMock()
+    with pytest.raises(ValueError):
+        async with app.router.lifespan_context(app):
+            pytest.fail("unexpected startup")
+    store.initialize.assert_not_awaited()
+
+
+async def test_dev_login_disabled_by_default_and_loopback_flow(
+    jwt_settings: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from cryptography.hazmat.primitives.serialization import NoEncryption, PrivateFormat
+
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_path = tmp_path / "issuer_private.pem"
+    pub_path = tmp_path / "issuer.pem"
+    priv_path.write_bytes(
+        priv_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    )
+    pub_path.write_bytes(
+        priv_key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    )
+    password = secrets.token_urlsafe(12)
+
+    # 默认关闭：路由不挂载且被认证中间件拦截
+    disabled_app = identity_app(jwt_settings)
+    async with (
+        disabled_app.router.lifespan_context(disabled_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=disabled_app), base_url="http://test"
+        ) as client,
+    ):
+        resp = await client.post(
+            "/api/v1/auth/login", json={"username": "demo", "password": password}
+        )
+        assert resp.status_code == 401
+
+    # dev/test 显式开启：校验错误凭证、非回环拒绝、正确凭证换取可用 RS256 JWT
+    enabled_settings = jwt_settings.model_copy(
+        update={
+            "app_env": "test",
+            "auth_jwt_public_key_path": str(pub_path),
+            "auth_jwt_private_key_path": str(priv_path),
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "demo",
+            "auth_dev_login_password": SecretStr(password),
+            "auth_dev_login_tenant_id": "tenant-a",
+            "auth_dev_login_roles": "admin",
+            "auth_dev_login_ttl_seconds": 3600,
+        }
+    )
+    app = identity_app(enabled_settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        bad = await client.post(
+            "/api/v1/auth/login", json={"username": "demo", "password": "wrong"}
+        )
+        assert bad.status_code == 401
+        assert bad.json()["detail"]["error"] == "INVALID_CREDENTIALS"
+        assert password not in bad.text and password not in caplog.text
+
+        bad_user = await client.post(
+            "/api/v1/auth/login", json={"username": "other", "password": password}
+        )
+        assert bad_user.status_code == 401
+        assert bad_user.json()["detail"]["error"] == "INVALID_CREDENTIALS"
+
+        ok = await client.post(
+            "/api/v1/auth/login", json={"username": "demo", "password": password}
+        )
+        assert ok.status_code == 200
+        payload = ok.json()
+        assert payload["token_type"] == "bearer"
+        assert payload["user_id"] == "demo"
+        assert payload["tenant_id"] == "tenant-a"
+        assert payload["tenant_roles"] == ["admin"]
+        assert payload["expires_in"] == 3600
+        assert password not in ok.text
+
+        me = await client.get(
+            "/test-identity", headers={"Authorization": f"Bearer {payload['access_token']}"}
+        )
+        assert me.status_code == 200
+        assert me.json()["user_id"] == "demo"
+        assert me.json()["tenant_id"] == "tenant-a"
+        assert me.json()["roles"] == ["admin"]
+
+        remote = httpx.ASGITransport(app=app, client=("192.0.2.1", 80))
+        async with httpx.AsyncClient(transport=remote, base_url="http://test") as external:
+            ext_resp = await external.post(
+                "/api/v1/auth/login", json={"username": "demo", "password": password}
+            )
+            assert ext_resp.status_code == 401

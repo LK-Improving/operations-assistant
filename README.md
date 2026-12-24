@@ -235,8 +235,25 @@ EXTRAS=rag ENABLED_EXTENSIONS=rag RAG_BACKEND=qdrant docker compose --profile ra
 $env:EXTRAS="rag"; $env:ENABLED_EXTENSIONS="rag"; $env:RAG_BACKEND="qdrant"; docker compose --profile rag up -d --build
 
 # 3. 一键拉起完整基础设施（应用 + Qdrant + PostgreSQL + Redis）
-# 在 .env 中设置 DATABASE_URL=postgresql+asyncpg://agent:agent@postgres:5432/agent 与 EXTRAS=rag,postgres,memory
+# 若宿主机 :5432/:5433 已被占用，请在 .env 设置 POSTGRES_PORT=15432（容器内部网络仍保持 postgres:5432）
+# 容器内 app 连接串：DATABASE_URL=postgresql+asyncpg://agent:agent@postgres:5432/agent
+# 宿主机直连 migration/pytest 连接串：postgresql+asyncpg://agent:agent@127.0.0.1:15432/agent
 docker compose --profile infra up -d --build
+
+# M2 知识库本地联调（真实语义 Embedding + 双 Qdrant 视图 + admin JWT）
+# 1) 启用 ENABLED_EXTENSIONS=rag, RAG_BACKEND=qdrant, EMBEDDING_PROVIDER=openai_compatible
+#    本机 Ollama 示例: EMBEDDING_BASE_URL=http://127.0.0.1:11434/v1, EMBEDDING_MODEL=qwen3-embedding:0.6b, EMBEDDING_DIMS=1024
+#    （可选 EMBEDDING_QUERY_INSTRUCTION 仅作用于 query 侧，文档入库不附加）
+# 2) 使用离线脚本签发本地 admin JWT（严禁用于生产）：
+#    uv run python scripts/dev_issue_jwt.py --tenant-id tenant-a --roles admin
+#    按输出配置 AUTH_MODE=jwt / AUTH_JWT_ISSUER / AUTH_JWT_AUDIENCE / AUTH_JWT_PUBLIC_KEY_PATH，
+#    再将生成的 Bearer Token 粘贴至前端右上角「连接配置」。
+#
+# M3a 运营指标落库与幂等导入（仅开发环境显式执行，服务启动绝不自动灌数或回退 Mock）
+# uv run alembic upgrade head
+# uv run python scripts/seed_metrics.py --tenant-id tenant-a
+#   （默认按 Asia/Shanghai UTC+8 计算 anchor-date，可重复执行；CSV 样本按互斥归因无跨渠道去重构建）
+#   仅显式运行 `uv run python cli.py --mock` 时才向临时内存 SQLite 导入演示样本并给出提示。
 
 # 4. 停止并清理全部 Profile 服务
 docker compose --profile rag --profile infra down

@@ -75,7 +75,15 @@ class Settings(BaseSettings):
     auth_jwt_issuer: str = ""
     auth_jwt_audience: str = ""
     auth_jwt_public_key_path: str = ""
+    auth_jwt_private_key_path: str = ""
     auth_mock_token: SecretStr = SecretStr("")
+    # 仅本机 dev/test 环境显式启用账号密码换取短期 JWT（生产禁止启用）
+    auth_dev_login_enabled: bool = False
+    auth_dev_login_username: str = ""
+    auth_dev_login_password: SecretStr = SecretStr("")
+    auth_dev_login_tenant_id: str = "tenant-a"
+    auth_dev_login_roles: str = "admin"
+    auth_dev_login_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
 
     # --- 可插拔扩展动态开关 ---
     enabled_extensions: str = Field(default="", description="逗号分隔的启用扩展名")

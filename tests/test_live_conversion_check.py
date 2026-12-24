@@ -25,9 +25,10 @@ def _module():
 def test_summary_accepts_evidence_backed_conversion_run() -> None:
     module = _module()
     state = AgentState()
-    state.final_answer = "```json\n{}\n```\n按本地模拟数据，流量占比效应负0.5个百分点。"
+    state.final_answer = "按PostgreSQL，流量占比效应负0.5个百分点。"
     state.data["conversion_analysis"] = {
         "status": "ok",
+        "source": "PostgreSQL",
         "overall_change": -0.005,
         "mix_effect": -0.005,
         "rate_effect": 0,
