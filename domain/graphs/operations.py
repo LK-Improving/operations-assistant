@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
 
 from core.context import AgentState, RuntimeContext
 from core.engine import END, CompiledGraph, EngineRuntime, StateGraph
@@ -127,9 +128,11 @@ async def operations_agent(
     tools = STEP_ALLOWED_TOOLS
     last_text_done: AgentEvent | None = None
     last_usage: dict[str, int] | None = None
+    current_date = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     prompt = runtime.prompts.render(
         "assistant",
         "system",
+        current_date=current_date,
         available_tools=[
             t["function"]["name"] for t in runtime.registry.get_openai_tools(ctx, tool_names=tools)
         ],

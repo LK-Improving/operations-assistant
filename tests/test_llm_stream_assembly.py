@@ -454,3 +454,25 @@ async def test_absent_or_empty_tools_are_omitted() -> None:
     assert completions.calls[2]["tools"] == TOOL_SCHEMA
     assert "tool_choice" not in completions.calls[0]
     assert "tool_choice" not in completions.calls[1]
+
+
+async def test_enable_thinking_toggle_and_base_url_normalization() -> None:
+    completions = _Completions()
+    completions.chunks = [_chunk(content="ok", finish_reason="stop")]
+
+    default_client = _client(completions)
+    _, exc1 = await _drive(default_client, tools=None)
+    assert exc1 is None
+    assert "extra_body" not in completions.calls[0]
+
+    no_think_client = LLMClient(
+        api_key=API_KEY,
+        base_url="https://api.siliconflow.cn/v1/chat/completions",
+        model="Qwen/Qwen3-8B",
+        enable_thinking=False,
+    )
+    assert no_think_client.base_url == "https://api.siliconflow.cn/v1"
+    no_think_client._client = _FakeOpenAI(completions)  # type: ignore[assignment]
+    _, exc2 = await _drive(no_think_client, tools=None)
+    assert exc2 is None
+    assert completions.calls[1]["extra_body"] == {"enable_thinking": False}

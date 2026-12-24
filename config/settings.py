@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,10 +27,21 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
     llm_max_retries: int = Field(default=2, ge=0)
+    llm_enable_thinking: bool | None = Field(
+        default=None,
+        description="可选：透传 extra_body.enable_thinking（如 Qwen3 系列设 false 可关闭隐藏思考链大幅降低延迟；留空不发送）",
+    )
     llm_mock_mode: bool = Field(
         default=False,
         description="开启后使用内置流式 Mock LLM，便于无 API Key 本地联调",
     )
+
+    @field_validator("llm_enable_thinking", mode="before")
+    @classmethod
+    def _empty_thinking_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # --- 图引擎与默认身份配置 ---
     engine_max_steps: int = Field(default=8, ge=1, description="单轮最大执行步数，超限触发无工具兜底")

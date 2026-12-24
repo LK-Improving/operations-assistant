@@ -469,6 +469,7 @@ async def test_server_cancel_releases_lock_and_supports_direct_and_supplement_re
         # 等待原 SSE 流优雅收尾
         sse_resp = await asyncio.wait_for(sse_task, timeout=3.0)
         assert sse_resp.status_code == 200
+        assert "no-transform" in sse_resp.headers.get("cache-control", "").lower()
         frames = _parse_sse_frames(sse_resp.text)
         event_names = [name for name, _ in frames]
         assert "run_paused" in event_names

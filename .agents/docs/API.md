@@ -39,7 +39,7 @@
   - `resume_paused: bool = false`（是否从 `paused` 暂停断点无损续跑：直接继续或带补充要求继续，均不重复调用已完成工具）
   - `attachments: list[dict] | None`（可选，仅接受 `AttachmentRef` 引用，必须包含 `attachment_id` 与 `attachment://` 前缀 `storage_uri`，严禁内联 Base64）
   - `max_steps: int | None`（可选，`1..50`）
-- **成功响应**：`200 OK`，`Content-Type: text/event-stream`，响应头含 `Cache-Control: no-cache`、`X-Accel-Buffering: no`、`X-Session-Id`、`X-Trace-Id`、`X-Session-Lock: acquired`。
+- **成功响应**：`200 OK`，`Content-Type: text/event-stream`，响应头含 `Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`、`X-Session-Id`、`X-Trace-Id`、`X-Session-Lock: acquired`。
 - **SSE 帧格式**（`core/events.py` `AgentEvent.to_sse()`）：
   ```text
   event: <EventType>

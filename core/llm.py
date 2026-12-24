@@ -197,15 +197,20 @@ class LLMClient:
         temperature: float = 0.2,
         timeout: float = 60.0,
         max_retries: int = 2,
+        enable_thinking: bool | None = None,
         mock_mode: bool = False,
         mock_handler: MockLLMHandler | None = None,
     ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        if cleaned_url.lower().endswith("/chat/completions"):
+            cleaned_url = cleaned_url[: -len("/chat/completions")].rstrip("/")
         self.api_key = api_key
-        self.base_url = base_url
+        self.base_url = cleaned_url or "https://api.openai.com/v1"
         self.model = model
         self.temperature = temperature
         self.timeout = timeout
         self.max_retries = max_retries
+        self.enable_thinking = enable_thinking
         self.mock_mode = mock_mode
         self._mock_handler = mock_handler
         self._client: AsyncOpenAI | None = None
@@ -225,6 +230,7 @@ class LLMClient:
             temperature=settings.llm_temperature,
             timeout=settings.llm_timeout_seconds,
             max_retries=settings.llm_max_retries,
+            enable_thinking=settings.llm_enable_thinking,
             mock_mode=settings.llm_mock_mode if mock_mode is None else mock_mode,
             mock_handler=mock_handler,
         )
@@ -273,6 +279,8 @@ class LLMClient:
             "temperature": target_temp,
             "stream": True,
         }
+        if self.enable_thinking is not None:
+            request_kwargs["extra_body"] = {"enable_thinking": self.enable_thinking}
         # OpenAI 兼容接口严禁传空数组 tools=[]；且兜底总结时必须完全省略 tools
         if tools:
             request_kwargs["tools"] = tools
