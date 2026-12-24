@@ -10,6 +10,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import domain.business.models  # noqa: F401  确保核心业务表注册到 DomainBase.metadata
 import domain.knowledge.models  # noqa: F401  确保知识库 ORM 表注册到 DomainBase.metadata
 import domain.metrics.models  # noqa: F401  确保运营指标 ORM 表注册到 DomainBase.metadata
 import domain.reports.models  # noqa: F401  确保运营复盘报告 ORM 表注册到 DomainBase.metadata

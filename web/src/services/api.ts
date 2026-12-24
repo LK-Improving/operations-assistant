@@ -2,6 +2,13 @@ import type {
   ApprovalDetailResponse,
   ApprovalRecord,
   AttachmentRef,
+  BusinessFacetsResponse,
+  BusinessImportResponse,
+  BusinessQueryResponse,
+  BusinessRecordDetailResponse,
+  BusinessResourceName,
+  BusinessSeedResponse,
+  BusinessStatusResponse,
   ChannelBreakdownResponse,
   CitationsView,
   DataSourceStatus,
@@ -1083,4 +1090,119 @@ export async function runJoinPreview(
   });
   if (!response.ok) throw await parseStructuredApiError(response);
   return (await response.json()) as JoinPreviewResponse;
+}
+
+export async function fetchBusinessStatus(
+  options: ApiClientOptions,
+): Promise<BusinessStatusResponse> {
+  const response = await fetch(resolveUrl(options.apiBase, '/api/v1/business/status'), {
+    method: 'GET',
+    headers: authHeaders(options.token),
+  });
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as BusinessStatusResponse;
+}
+
+export async function seedBusinessTables(
+  options: ApiClientOptions,
+  force = false,
+): Promise<BusinessSeedResponse> {
+  const response = await fetch(resolveUrl(options.apiBase, '/api/v1/business/seed'), {
+    method: 'POST',
+    headers: {
+      ...authHeaders(options.token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ force }),
+  });
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as BusinessSeedResponse;
+}
+
+export async function queryBusinessResource(
+  options: ApiClientOptions,
+  resource: BusinessResourceName,
+  payload: {
+    page: number;
+    page_size: number;
+    sort_by?: string;
+    sort_dir?: 'asc' | 'desc';
+    search?: string;
+    filters: DatasetFilterCondition[];
+  },
+): Promise<BusinessQueryResponse> {
+  const response = await fetch(
+    resolveUrl(options.apiBase, `/api/v1/business/${encodeURIComponent(resource)}/query`),
+    {
+      method: 'POST',
+      headers: {
+        ...authHeaders(options.token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as BusinessQueryResponse;
+}
+
+export async function fetchBusinessFacets(
+  options: ApiClientOptions,
+  resource: BusinessResourceName,
+  payload?: {
+    columns?: string[];
+    max_values?: number;
+  },
+): Promise<BusinessFacetsResponse> {
+  const response = await fetch(
+    resolveUrl(options.apiBase, `/api/v1/business/${encodeURIComponent(resource)}/facets`),
+    {
+      method: 'POST',
+      headers: {
+        ...authHeaders(options.token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as BusinessFacetsResponse;
+}
+
+export async function fetchBusinessRecordDetail(
+  options: ApiClientOptions,
+  resource: BusinessResourceName,
+  recordId: string,
+): Promise<BusinessRecordDetailResponse> {
+  const response = await fetch(
+    resolveUrl(
+      options.apiBase,
+      `/api/v1/business/${encodeURIComponent(resource)}/${encodeURIComponent(recordId)}`,
+    ),
+    {
+      method: 'GET',
+      headers: authHeaders(options.token),
+    },
+  );
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as BusinessRecordDetailResponse;
+}
+
+export async function importBusinessResource(
+  options: ApiClientOptions,
+  resource: BusinessResourceName,
+  file: File,
+): Promise<BusinessImportResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  const response = await fetch(
+    resolveUrl(options.apiBase, `/api/v1/business/${encodeURIComponent(resource)}/import`),
+    {
+      method: 'POST',
+      headers: authHeaders(options.token),
+      body: form,
+    },
+  );
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as BusinessImportResponse;
 }

@@ -65,6 +65,7 @@ class DomainDBResources:
 
     async def create_tables_for_tests(self) -> None:
         """仅限单测/临时 SQLite 环境使用；生产必须通过 Alembic 迁移。"""
+        import domain.business.models  # noqa: F401
         import domain.knowledge.models  # noqa: F401
         import domain.metrics.models  # noqa: F401
         import domain.reports.models  # noqa: F401

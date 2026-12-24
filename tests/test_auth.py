@@ -167,6 +167,8 @@ async def test_all_operations_require_auth_before_locks_and_body(
                     doc_id="doc1",
                     report_id="r1",
                     approval_id="a1",
+                    resource="orders",
+                    record_id="ORD000001",
                 )
                 response = await client.request(
                     method, url, headers=SPOOFED, json={"session_id": "s1"}

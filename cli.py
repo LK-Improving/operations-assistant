@@ -418,12 +418,15 @@ async def main() -> None:
         roles=tuple(settings.default_roles_list),
     )
 
+    from domain.business.service import BusinessDataService
     from domain.db import create_domain_db_resources
     from domain.metrics.service import MetricsService
+    from domain.tools.business import register_business_tools
     from domain.tools.metrics import register_metrics_tools
 
     domain_db: Any = None
     registered_metrics_tools: tuple[str, ...] = ()
+    registered_business_tools: tuple[str, ...] = ()
     if args.mock:
         mock_settings = settings.model_copy(update={"database_url": "sqlite+aiosqlite:///:memory:"})
         domain_db = create_domain_db_resources(mock_settings)
@@ -455,6 +458,8 @@ async def main() -> None:
             rag_enabled="rag" in settings.enabled_extensions_list,
         )
     registered_metrics_tools = register_metrics_tools(registry, metrics_service)
+    if domain_db is not None:
+        registered_business_tools = register_business_tools(registry, BusinessDataService(domain_db))
 
     try:
         assembly = build_business_assembly(mock_mode=mock_mode)
@@ -581,6 +586,8 @@ async def main() -> None:
 
     finally:
         for tool_name in registered_metrics_tools:
+            registry.unregister_tool(tool_name)
+        for tool_name in registered_business_tools:
             registry.unregister_tool(tool_name)
         if domain_db is not None:
             await domain_db.dispose()

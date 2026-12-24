@@ -413,9 +413,13 @@ def _has_report_publish_receipt(turn: list[dict[str, Any]]) -> bool:
 
 
 def _has_table_tool_receipt(turn: list[dict[str, Any]]) -> bool:
-    """检查本轮是否真实调用过上传表格分析工具（避免误杀带表格回执的 GMV/转化率回答，但不放过无证据编造）。"""
+    """检查本轮是否真实调用过表格分析或业务库查询工具（避免误杀带真实查库回执的回答，但不放过无证据编造）。"""
     for message in turn:
-        if message.get("role") != "tool" or message.get("name") not in {"query_table", "inspect_table"}:
+        if message.get("role") != "tool" or message.get("name") not in {
+            "query_table",
+            "inspect_table",
+            "query_business_db",
+        }:
             continue
         try:
             row = json.loads(message.get("content", ""))
@@ -429,6 +433,7 @@ def _has_table_tool_receipt(turn: list[dict[str, Any]]) -> bool:
                 "SHEET_NOT_FOUND",
                 "TABLE_QUERY_TIMEOUT",
                 "SQL_SECURITY_VIOLATION",
+                "BUSINESS_DB_QUERY_ERROR",
             }
         ):
             return True

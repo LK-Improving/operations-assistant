@@ -1,38 +1,57 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
-import { importDataset, type ApiClientOptions } from '@/services/api';
-import type { AttachmentRef } from '@/types/protocol';
+import {
+  importBusinessResource,
+  importDataset,
+  type ApiClientOptions,
+} from '@/services/api';
+import type {
+  AttachmentRef,
+  BusinessImportResponse,
+  BusinessResourceName,
+} from '@/types/protocol';
 
 interface ImportTableModalProps {
   open: boolean;
   apiOpts: ApiClientOptions;
-  /** 若从指定业务模块（如订单管理）打开，自动绑定内部表别名，无需业务用户填写英文别名 */
-  fixedAlias?: string;
-  fixedGroup?: string;
+  /** 指定后直接写入 PostgreSQL 核心业务表；未指定时上传至自定义临时表格（DuckDB） */
+  businessResource?: BusinessResourceName;
   title?: string;
   subtitle?: string;
   onClose: () => void;
-  onImported: (created: AttachmentRef) => void | Promise<void>;
+  onImported?: (created: AttachmentRef) => void | Promise<void>;
+  onBusinessImported?: (result: BusinessImportResponse) => void | Promise<void>;
 }
 
 export const ImportTableModal: React.FC<ImportTableModalProps> = ({
   open,
   apiOpts,
-  fixedAlias,
-  fixedGroup,
-  title = '导入业务数据表',
-  subtitle = '支持上传 Excel (.xlsx) 或 CSV / TSV / Parquet 数据文件，系统将自动识别字段名称。',
+  businessResource,
+  title = '导入数据表',
+  subtitle = '支持上传 Excel (.xlsx) 或 CSV / TSV 文件。',
   onClose,
   onImported,
+  onBusinessImported,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [groupName, setGroupName] = useState(fixedGroup ?? '');
+  const [groupName, setGroupName] = useState('');
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, open, submitting]);
+
   if (!open) return null;
+
+  const acceptExts = businessResource ? '.csv,.tsv,.xlsx' : '.csv,.tsv,.parquet,.xlsx';
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -43,17 +62,22 @@ export const ImportTableModal: React.FC<ImportTableModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      const created = await importDataset(apiOpts, {
-        file,
-        table_alias: fixedAlias || undefined,
-        dataset_group: (fixedGroup ?? groupName).trim() || undefined,
-        description: description.trim() || undefined,
-        persistent: true,
-      });
-      setFile(null);
-      setDescription('');
-      if (!fixedGroup) setGroupName('');
-      await onImported(created);
+      if (businessResource) {
+        const res = await importBusinessResource(apiOpts, businessResource, file);
+        setFile(null);
+        await onBusinessImported?.(res);
+      } else {
+        const created = await importDataset(apiOpts, {
+          file,
+          dataset_group: groupName.trim() || undefined,
+          description: description.trim() || undefined,
+          persistent: false,
+        });
+        setFile(null);
+        setGroupName('');
+        setDescription('');
+        await onImported?.(created);
+      }
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '导入数据表失败，请检查文件格式后重试。');
@@ -105,7 +129,7 @@ export const ImportTableModal: React.FC<ImportTableModalProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".csv,.tsv,.parquet,.xlsx"
+                accept={acceptExts}
                 onChange={(e) => {
                   setFile(e.target.files?.[0] ?? null);
                   setError(null);
@@ -128,47 +152,50 @@ export const ImportTableModal: React.FC<ImportTableModalProps> = ({
                   <span className="font-label text-label-md text-on-surface">
                     点击选择 Excel / CSV 文件
                   </span>
-                  <span className="font-body text-[12px]">支持 .xlsx、.csv、.tsv、.parquet</span>
+                  <span className="font-body text-[12px]">
+                    {businessResource ? '支持 .xlsx、.csv、.tsv（按主键增量更新入库）' : '支持 .xlsx、.csv、.tsv、.parquet'}
+                  </span>
                 </div>
               )}
             </div>
           </div>
 
-          {!fixedGroup ? (
-            <div>
-              <label
-                htmlFor="import-table-group"
-                className="block font-label text-label-md text-on-surface mb-xs"
-              >
-                业务分类（可选）
-              </label>
-              <input
-                id="import-table-group"
-                type="text"
-                value={groupName}
-                onChange={(e) => setGroupName(e.target.value)}
-                placeholder="例如：销售台账、门店统计、客户档案"
-                className="w-full rounded border border-border-subtle bg-surface px-md py-sm text-body-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
-              />
-            </div>
+          {!businessResource ? (
+            <>
+              <div>
+                <label
+                  htmlFor="import-table-group"
+                  className="block font-label text-label-md text-on-surface mb-xs"
+                >
+                  业务分类（可选）
+                </label>
+                <input
+                  id="import-table-group"
+                  type="text"
+                  value={groupName}
+                  onChange={(e) => setGroupName(e.target.value)}
+                  placeholder="例如：销售台账、临时报表、客户清单"
+                  className="w-full rounded border border-border-subtle bg-surface px-md py-sm text-body-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="import-table-desc"
+                  className="block font-label text-label-md text-on-surface mb-xs"
+                >
+                  业务说明（可选）
+                </label>
+                <input
+                  id="import-table-desc"
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="简要说明文件来源或分析用途"
+                  className="w-full rounded border border-border-subtle bg-surface px-md py-sm text-body-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
+                />
+              </div>
+            </>
           ) : null}
-
-          <div>
-            <label
-              htmlFor="import-table-desc"
-              className="block font-label text-label-md text-on-surface mb-xs"
-            >
-              业务说明（可选）
-            </label>
-            <input
-              id="import-table-desc"
-              type="text"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="简要说明数据来源或统计口径，方便团队查找"
-              className="w-full rounded border border-border-subtle bg-surface px-md py-sm text-body-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
-            />
-          </div>
 
           {error ? (
             <div className="rounded bg-error-container border border-error-border px-md py-sm text-body-sm text-error">

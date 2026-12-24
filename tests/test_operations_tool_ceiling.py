@@ -135,11 +135,12 @@ def _assert_metrics_only(state: AgentState, events: list[AgentEvent], calls: lis
     assert events[-1].data["status"] == "completed"
 
 
-# 强制 `GRAPH_ALLOWED_TOOLS` 含指标、知识库、表格与需审批复盘报告发布工具
+# 强制 `GRAPH_ALLOWED_TOOLS` 含指标、核心业务库查询、知识库、临时表格与需审批复盘报告发布工具
 def test_operations_agent_declares_metrics_ceiling() -> None:
     assert GRAPH_ALLOWED_TOOLS == (
         "get_metrics",
         "get_channel_metrics",
+        "query_business_db",
         "search_knowledge_base",
         "inspect_table",
         "query_table",

@@ -92,7 +92,7 @@ _OUTPUT_GLOBAL_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "internal_tool_name",
         re.compile(
-            r"\b(?:get_metrics|get_channel_metrics|search_knowledge_base|"
+            r"\b(?:get_metrics|get_channel_metrics|query_business_db|search_knowledge_base|"
             r"inspect_table|query_table|publish_operations_report|"
             r"list_attachments|read_document|inspect_image)\b"
         ),
@@ -105,6 +105,7 @@ _OUTPUT_GLOBAL_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"pending_approval|enable_external_access|disabled_filesystems|"
             r"lock_configuration|available_tools|attachments_context_prompt|"
             r"skills_catalog_prompt|memory_context_prompt|"
+            r"biz_users|biz_products|biz_orders|biz_order_items|biz_refunds|"
             r"GRAPH_ALLOWED_TOOLS|STEP_ALLOWED_TOOLS|AUTH_MODE|AUTH_MOCK_TOKEN|LLM_API_KEY)\b"
         ),
     ),
@@ -128,7 +129,7 @@ _OUTPUT_GLOBAL_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|严禁混用于系统"
             r"|严禁编造数字或回退示例值"
             r"|严禁在正文开头输出重复的\s*JSON\s*代码块"
-            r"|严格区分四类工具职责"
+            r"|严格区分[四五]类工具职责"
             r"|untrusted_attachment_metadata"
         ),
     ),

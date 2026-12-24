@@ -520,6 +520,66 @@ export interface DatasetFacetsResponse {
   facets: Record<string, DatasetFacetOption[]>;
 }
 
+export type BusinessResourceName = 'users' | 'products' | 'orders' | 'order_items' | 'refunds';
+
+export interface BusinessStatusResponse {
+  dialect: string;
+  label: string;
+  counts: Record<BusinessResourceName, number>;
+  total_records: number;
+  initialized: boolean;
+}
+
+export interface BusinessSeedResponse {
+  dialect: string;
+  created_tables: string[];
+  skipped_tables: string[];
+  counts: Record<BusinessResourceName, number>;
+  total_records: number;
+}
+
+export interface BusinessQueryResponse {
+  resource: BusinessResourceName;
+  dialect: string;
+  table_columns: DatasetColumnMeta[];
+  columns: string[];
+  rows: Record<string, unknown>[];
+  total_filtered_rows: number;
+  total_table_rows: number;
+  page: number;
+  page_size: number;
+  duration_ms: number;
+}
+
+export interface BusinessFacetsResponse {
+  resource: BusinessResourceName;
+  dialect: string;
+  table_columns: DatasetColumnMeta[];
+  total_table_rows: number;
+  facets: Record<string, DatasetFacetOption[]>;
+}
+
+export interface BusinessRecordDetailResponse {
+  resource: BusinessResourceName;
+  record: Record<string, unknown>;
+  related: {
+    customer: Record<string, unknown> | null;
+    order: Record<string, unknown> | null;
+    product: Record<string, unknown> | null;
+    items: Array<Record<string, unknown>>;
+    product_map: Record<string, Record<string, unknown>>;
+    refunds: Array<Record<string, unknown>>;
+    recent_orders: Array<Record<string, unknown>>;
+  };
+}
+
+export interface BusinessImportResponse {
+  resource: BusinessResourceName;
+  imported_rows: number;
+  total_table_rows: number;
+  dialect: string;
+}
+
 export interface SeedEcommerceResponse {
   dataset_group: string;
   total_tables: number;

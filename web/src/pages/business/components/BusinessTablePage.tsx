@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Database,
   Eye,
   Loader2,
   MessageSquarePlus,
@@ -17,22 +18,24 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Link, useLocation } from 'umi';
+import { history, Link, useLocation } from 'umi';
 import { useWorkbench } from '@/context/WorkbenchContext';
 import {
-  fetchDatasetFacets,
-  listDatasets,
-  queryDatasetBrowser,
-  seedEcommerceDataset,
+  fetchBusinessFacets,
+  fetchBusinessStatus,
+  queryBusinessResource,
+  seedBusinessTables,
   type ApiClientOptions,
 } from '@/services/api';
-import type { AttachmentRef, DatasetFacetOption, DatasetQueryResponse } from '@/types/protocol';
+import type {
+  BusinessQueryResponse,
+  BusinessStatusResponse,
+  DatasetFacetOption,
+} from '@/types/protocol';
 import {
   BUSINESS_MODULES,
-  findDatasetForAlias,
   formatBusinessCellValue,
   getBadgeToneClass,
-  isCoreBusinessDataset,
   type BusinessModuleKey,
   type SearchFieldConfig,
 } from '../config';
@@ -70,20 +73,20 @@ function buildPageNumbers(current: number, total: number): Array<number | 'ellip
 export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey, icon: Icon }) => {
   const config = BUSINESS_MODULES[moduleKey];
   const location = useLocation();
-  const { connection, goToLogin, mountAttachmentsToNewSession } = useWorkbench();
+  const { connection, goToLogin, createNewSession } = useWorkbench();
   const apiOpts = useMemo<ApiClientOptions>(
     () => ({ apiBase: connection.apiBase, token: connection.token }),
     [connection.apiBase, connection.token],
   );
 
-  // 底层数据集解析状态
-  const [allDatasets, setAllDatasets] = useState<AttachmentRef[]>([]);
-  const [loadingDatasets, setLoadingDatasets] = useState(true);
+  // PostgreSQL 业务库状态
+  const [bizStatus, setBizStatus] = useState<BusinessStatusResponse | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(true);
   const [seeding, setSeeding] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
 
-  // 按字段名称查询表单状态（draft 与 applied 分离，支持回车或点查询生效）
+  // 按字段名称查询表单状态
   const [formValues, setFormValues] = useState<SearchFormValues>(() =>
     extractInitialValuesFromSearch(location.search, config.searchFields),
   );
@@ -92,13 +95,13 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
   );
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
-  // 排序、分页与结果
+  // 排序、分页与查询结果
   const [sortBy, setSortBy] = useState<string>(config.defaultSortBy ?? '');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(config.defaultSortDir ?? 'asc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [jumpInput, setJumpInput] = useState('');
-  const [queryRes, setQueryRes] = useState<DatasetQueryResponse | null>(null);
+  const [queryRes, setQueryRes] = useState<BusinessQueryResponse | null>(null);
   const [loadingRows, setLoadingRows] = useState(false);
 
   // 分类枚举值与计数
@@ -108,7 +111,7 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
   // 详情抽屉
   const [detailRow, setDetailRow] = useState<Record<string, unknown> | null>(null);
 
-  // 监听 URL 参数变化（跨模块点击跳转如 订单 -> 用户管理?user_id=U00001）
+  // 监听 URL 参数变化（跨模块点击跳转如 订单 -> 用户管理?user_id=U02065）
   useEffect(() => {
     const initial = extractInitialValuesFromSearch(location.search, config.searchFields);
     setFormValues(initial);
@@ -120,85 +123,62 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
     if (hasSecondary) setShowMoreFilters(true);
   }, [config.searchFields, location.search]);
 
-  const loadDatasets = useCallback(async () => {
+  const loadStatus = useCallback(async () => {
     if (!apiOpts.token.trim()) return;
-    setLoadingDatasets(true);
+    setLoadingStatus(true);
     try {
-      const res = await listDatasets(apiOpts);
-      setAllDatasets(res.datasets);
+      const res = await fetchBusinessStatus(apiOpts);
+      setBizStatus(res);
+      setTotalTableRows(res.counts[moduleKey] ?? 0);
     } catch (err) {
       setNotice({
         tone: 'error',
-        text: err instanceof Error ? err.message : '加载业务数据目录失败，请稍后重试。',
+        text: err instanceof Error ? err.message : '加载业务数据库状态失败，请检查后端服务。',
       });
     } finally {
-      setLoadingDatasets(false);
+      setLoadingStatus(false);
     }
-  }, [apiOpts]);
+  }, [apiOpts, moduleKey]);
 
   useEffect(() => {
-    void loadDatasets();
-  }, [loadDatasets]);
+    void loadStatus();
+  }, [loadStatus]);
 
-  const activeDataset = useMemo(
-    () => findDatasetForAlias(allDatasets, config.tableAlias),
-    [allDatasets, config.tableAlias],
-  );
+  const hasData = (bizStatus?.counts[moduleKey] ?? 0) > 0;
 
-  // 加载分类下拉选项与快捷状态标签统计
-  useEffect(() => {
-    if (!activeDataset || !apiOpts.token.trim() || config.facetColumns.length === 0) {
+  const loadFacets = useCallback(async () => {
+    if (!hasData || !apiOpts.token.trim() || config.facetColumns.length === 0) {
       setFacets({});
       return;
     }
-    let cancelled = false;
-    fetchDatasetFacets(apiOpts, activeDataset.attachment_id, {
-      columns: config.facetColumns,
-      max_values: 50,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        setFacets(res.facets);
-        setTotalTableRows(res.total_table_rows);
-      })
-      .catch(() => {
-        // 下拉选项具备内置兜底，统计加载失败不阻断列表查询
+    try {
+      const res = await fetchBusinessFacets(apiOpts, moduleKey, {
+        columns: config.facetColumns,
+        max_values: 50,
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeDataset, apiOpts, config.facetColumns]);
+      setFacets(res.facets);
+      setTotalTableRows(res.total_table_rows);
+    } catch {
+      // 下拉选项具备内置兜底，统计加载失败不阻断查询
+    }
+  }, [apiOpts, config.facetColumns, hasData, moduleKey]);
+
+  useEffect(() => {
+    void loadFacets();
+  }, [loadFacets]);
 
   const colTypeMapRef = useRef<Record<string, string>>({});
   useEffect(() => {
     const map: Record<string, string> = {};
-    const metaCols = activeDataset?.metadata?.columns_schema;
-    if (Array.isArray(metaCols)) {
-      for (const col of metaCols as Array<{ name?: string; type?: string }>) {
-        if (col?.name && col?.type) map[col.name] = col.type;
-      }
-    }
     for (const col of queryRes?.table_columns ?? []) {
       map[col.name] = col.type;
     }
     colTypeMapRef.current = map;
-  }, [activeDataset, queryRes?.table_columns]);
-
-  const knownColumns = useMemo(() => {
-    const names = new Set<string>();
-    const preview = activeDataset?.metadata?.columns_preview;
-    if (Array.isArray(preview)) {
-      for (const c of preview) names.add(String(c));
-    }
-    for (const c of queryRes?.table_columns ?? []) names.add(c.name);
-    return names;
-  }, [activeDataset, queryRes?.table_columns]);
-  const knownColumnsRef = useRef<Set<string>>(knownColumns);
-  knownColumnsRef.current = knownColumns;
+  }, [queryRes?.table_columns]);
 
   const executeQuery = useCallback(
     async (overrideValues?: SearchFormValues, overridePage?: number) => {
-      if (!activeDataset || !apiOpts.token.trim()) {
+      if (!hasData || !apiOpts.token.trim()) {
         setQueryRes(null);
         return;
       }
@@ -209,14 +189,10 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
           overrideValues ?? appliedValues,
           colTypeMapRef.current,
         );
-        const safeSortBy =
-          sortBy && (knownColumnsRef.current.size === 0 || knownColumnsRef.current.has(sortBy))
-            ? sortBy
-            : undefined;
-        const res = await queryDatasetBrowser(apiOpts, activeDataset.attachment_id, {
+        const res = await queryBusinessResource(apiOpts, moduleKey, {
           page: overridePage ?? page,
           page_size: pageSize,
-          sort_by: safeSortBy,
+          sort_by: sortBy || undefined,
           sort_dir: sortDir,
           filters,
         });
@@ -232,11 +208,12 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
       }
     },
     [
-      activeDataset,
       apiOpts,
       appliedValues,
       config.searchFields,
       config.title,
+      hasData,
+      moduleKey,
       page,
       pageSize,
       sortBy,
@@ -245,10 +222,10 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
   );
 
   useEffect(() => {
-    if (activeDataset) {
+    if (hasData) {
       void executeQuery();
     }
-  }, [activeDataset, executeQuery]);
+  }, [executeQuery, hasData]);
 
   async function handleSeedBusinessData() {
     if (!apiOpts.token.trim()) {
@@ -258,15 +235,15 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
     setSeeding(true);
     setNotice(null);
     try {
-      const res = await seedEcommerceDataset(apiOpts);
+      const res = await seedBusinessTables(apiOpts);
       setNotice({
         tone: 'ok',
         text:
-          res.created_count > 0
-            ? `已初始化业务演示数据（涵盖订单、明细、退款、商品、用户共 ${res.total_tables} 个模块）。`
-            : '业务演示数据均已就绪。',
+          res.created_tables.length > 0
+            ? `已向业务数据库初始化 ${res.created_tables.length} 张核心业务表（共 ${res.total_records.toLocaleString('zh-CN')} 条记录）。`
+            : `核心业务数据已就绪（共 ${res.total_records.toLocaleString('zh-CN')} 条记录）。`,
       });
-      await loadDatasets();
+      await loadStatus();
     } catch (err) {
       setNotice({
         tone: 'error',
@@ -320,17 +297,9 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
     setPage(1);
   }
 
-  function handleAnalyzeInAssistant(includeAllCore: boolean) {
-    if (includeAllCore) {
-      const coreRefs = allDatasets.filter(isCoreBusinessDataset);
-      if (coreRefs.length > 0) {
-        mountAttachmentsToNewSession(coreRefs);
-        return;
-      }
-    }
-    if (activeDataset) {
-      mountAttachmentsToNewSession([activeDataset]);
-    }
+  function handleGoToAssistant() {
+    createNewSession();
+    history.push('/assistant');
   }
 
   const primaryFields = useMemo(
@@ -488,9 +457,15 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
               <h1 className="m-0 font-headline text-headline-lg text-on-surface leading-tight">
                 {config.title}
               </h1>
-              {activeDataset ? (
+              {bizStatus ? (
+                <span className="inline-flex items-center gap-1 px-sm py-[2px] rounded-full bg-primary-container text-on-primary-container font-label text-label-sm">
+                  <Database className="w-3 h-3" aria-hidden="true" />
+                  <span>{bizStatus.label}</span>
+                </span>
+              ) : null}
+              {hasData ? (
                 <span className="px-sm py-[2px] rounded-full bg-surface-subtle text-on-surface-muted font-label text-label-sm tabular-nums">
-                  共 {(totalTableRows || Number(activeDataset.metadata?.row_count || 0)).toLocaleString('zh-CN')} 条记录
+                  共 {totalTableRows.toLocaleString('zh-CN')} 条记录
                 </span>
               ) : null}
             </div>
@@ -510,14 +485,14 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
             <span>导入{config.recordName}数据</span>
           </button>
 
-          {activeDataset ? (
+          {hasData ? (
             <button
               type="button"
-              onClick={() => handleAnalyzeInAssistant(true)}
+              onClick={handleGoToAssistant}
               className="inline-flex items-center gap-xs px-md py-sm rounded bg-primary text-on-primary hover:bg-primary-hover font-label text-label-md transition-colors"
             >
               <MessageSquarePlus className="w-4 h-4" aria-hidden="true" />
-              <span>AI 助手分析</span>
+              <span>问 AI 助手</span>
             </button>
           ) : null}
         </div>
@@ -549,22 +524,22 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
 
       {/* 主内容区 */}
       <div className="flex-1 min-h-0 flex flex-col gap-md p-lg overflow-hidden">
-        {loadingDatasets && !activeDataset ? (
+        {loadingStatus && !hasData ? (
           <div className="flex-1 bg-surface border border-border-subtle rounded-md flex items-center justify-center gap-sm text-body-md text-on-surface-muted">
             <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
-            <span>正在加载{config.title}数据…</span>
+            <span>正在连接业务数据库加载{config.title}…</span>
           </div>
-        ) : !activeDataset ? (
+        ) : !hasData ? (
           <div className="flex-1 bg-surface border border-border-subtle rounded-md p-3xl flex flex-col items-center justify-center text-center gap-md">
             <div className="w-12 h-12 rounded-full bg-primary-container text-primary flex items-center justify-center">
               <Icon className="w-6 h-6" />
             </div>
             <div>
               <h2 className="m-0 font-headline text-headline-md text-on-surface">
-                尚未接入「{config.title}」业务数据
+                业务数据库中暂无「{config.title}」记录
               </h2>
-              <p className="m-0 mt-xs font-body text-body-sm text-on-surface-muted max-w-[460px]">
-                您可以一键初始化电商示例业务数据（含订单、明细、退款、商品与用户 5 个管理模块），或直接导入您本地的 Excel / CSV 业务文件。
+              <p className="m-0 mt-xs font-body text-body-sm text-on-surface-muted max-w-[480px]">
+                点击一键初始化即可将电商 5 大业务表（用户、商品、订单、订单明细、退款）写入数据库，初始化后页面与 AI 助手均可直接检索。
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-sm pt-xs">
@@ -579,7 +554,7 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
                 ) : (
                   <Sparkles className="w-4 h-4" aria-hidden="true" />
                 )}
-                <span>一键初始化示例业务数据</span>
+                <span>一键初始化业务数据库（5表）</span>
               </button>
               <button
                 type="button"
@@ -587,7 +562,7 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
                 className="inline-flex items-center gap-xs px-lg py-sm rounded border border-border-subtle bg-surface hover:bg-surface-subtle text-on-surface font-label text-label-md"
               >
                 <Upload className="w-4 h-4" aria-hidden="true" />
-                <span>手动导入表格文件</span>
+                <span>手动导入表格入库</span>
               </button>
             </div>
           </div>
@@ -670,7 +645,6 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
 
             {/* 2. 业务数据列表卡片 */}
             <section className="flex-1 min-h-0 bg-surface border border-border-subtle rounded-md shadow-sm flex flex-col overflow-hidden">
-              {/* 列表顶栏：快捷状态筛选标签 + 记录数 + 刷新 */}
               <div className="px-lg py-sm border-b border-border-subtle flex flex-wrap items-center justify-between gap-sm shrink-0">
                 {config.quickTabs ? (
                   <div className="flex items-center gap-xs flex-wrap" role="tablist">
@@ -689,7 +663,9 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
                       {totalTableRows > 0 ? (
                         <span
                           className={`font-mono text-[11px] tabular-nums ${
-                            activeQuickTabValue === '' ? 'text-on-primary/80' : 'text-on-surface-muted'
+                            activeQuickTabValue === ''
+                              ? 'text-on-primary/80'
+                              : 'text-on-surface-muted'
                           }`}
                         >
                           {totalTableRows.toLocaleString('zh-CN')}
@@ -735,11 +711,18 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
 
                 <div className="flex items-center gap-md">
                   <span className="font-body text-body-sm text-on-surface-muted tabular-nums">
-                    筛选命中 <strong className="text-on-surface">{totalFiltered.toLocaleString('zh-CN')}</strong> 条
+                    筛选命中{' '}
+                    <strong className="text-on-surface">
+                      {totalFiltered.toLocaleString('zh-CN')}
+                    </strong>{' '}
+                    条
                   </span>
                   <button
                     type="button"
-                    onClick={() => void executeQuery()}
+                    onClick={() => {
+                      void executeQuery();
+                      void loadFacets();
+                    }}
                     disabled={loadingRows}
                     title="刷新列表"
                     className="inline-flex items-center gap-1 px-sm py-xs rounded border border-border-subtle bg-surface hover:bg-surface-subtle text-label-sm text-on-surface-muted hover:text-on-surface disabled:opacity-45"
@@ -753,7 +736,6 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
                 </div>
               </div>
 
-              {/* 表格主体 */}
               <div className="flex-1 min-h-0 overflow-auto relative">
                 {loadingRows ? (
                   <div className="absolute inset-0 bg-surface/70 flex items-center justify-center z-10 text-body-sm text-on-surface-muted gap-xs">
@@ -787,7 +769,11 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
                           return (
                             <th
                               key={col.key}
-                              onClick={canSort && col.column ? () => handleToggleSort(col.column!) : undefined}
+                              onClick={
+                                canSort && col.column
+                                  ? () => handleToggleSort(col.column!)
+                                  : undefined
+                              }
                               className={`px-md py-sm font-label text-label-sm text-on-surface-muted whitespace-nowrap select-none ${
                                 col.align === 'right' ? 'text-right' : 'text-left'
                               } ${canSort ? 'cursor-pointer hover:text-on-surface' : ''}`}
@@ -895,12 +881,11 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
                 )}
               </div>
 
-              {/* 底部分页栏 */}
               <div className="px-lg py-sm border-t border-border-subtle bg-canvas-bg/50 flex flex-wrap items-center justify-between gap-sm shrink-0 text-label-sm text-on-surface-muted">
                 <div className="flex items-center gap-md flex-wrap">
                   <span className="tabular-nums">
-                    显示第 {rangeStart.toLocaleString('zh-CN')} - {rangeEnd.toLocaleString('zh-CN')} 条，共{' '}
-                    {totalFiltered.toLocaleString('zh-CN')} 条
+                    显示第 {rangeStart.toLocaleString('zh-CN')} - {rangeEnd.toLocaleString('zh-CN')}{' '}
+                    条，共 {totalFiltered.toLocaleString('zh-CN')} 条
                   </span>
                   <div className="inline-flex items-center gap-xs">
                     <span>每页</span>
@@ -996,7 +981,7 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
         )}
       </div>
 
-      {/* 业务详情抽屉 */}
+      {/* 业务详情抽屉（PostgreSQL 关联直查） */}
       <RecordDetailDrawer
         open={Boolean(detailRow)}
         title={`${config.recordName}详情${
@@ -1004,30 +989,31 @@ export const BusinessTablePage: React.FC<BusinessTablePageProps> = ({ moduleKey,
             ? ` · ${String(detailRow[config.primaryKeyColumn])}`
             : ''
         }`}
-        subtitle={`来自「${config.title}」业务台账`}
+        subtitle={`来自「${config.title}」`}
         row={detailRow}
         columns={config.columns}
         moduleKey={moduleKey}
-        allDatasets={allDatasets}
+        recordId={detailRow ? String(detailRow[config.primaryKeyColumn] ?? '') : undefined}
         apiOpts={apiOpts}
         onClose={() => setDetailRow(null)}
       />
 
-      {/* 导入业务数据弹窗 */}
+      {/* 导入业务数据到 PostgreSQL 弹窗 */}
       <ImportTableModal
         open={importOpen}
         apiOpts={apiOpts}
-        fixedAlias={config.tableAlias}
-        fixedGroup="ecommerce_demo"
-        title={`导入${config.recordName}数据`}
-        subtitle={`上传新的 ${config.recordName} Excel 或 CSV 文件后，将自动更新到「${config.title}」模块中。`}
+        businessResource={moduleKey}
+        title={`导入${config.recordName}数据入库`}
+        subtitle={`上传包含标准字段的 ${config.recordName} Excel 或 CSV 文件，将按主键增量写入业务数据库。`}
         onClose={() => setImportOpen(false)}
-        onImported={async (created) => {
+        onBusinessImported={async (result) => {
           setNotice({
             tone: 'ok',
-            text: `已导入「${created.filename}」到${config.title}。`,
+            text: `已导入 ${result.imported_rows.toLocaleString('zh-CN')} 条记录到${config.title}（当前共 ${result.total_table_rows.toLocaleString('zh-CN')} 条）。`,
           });
-          await loadDatasets();
+          await loadStatus();
+          await loadFacets();
+          await executeQuery();
         }}
       />
     </div>

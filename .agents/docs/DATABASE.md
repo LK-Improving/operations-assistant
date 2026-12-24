@@ -12,7 +12,8 @@
   - `0001_init_checkpoints`：核心 `agent_checkpoints`、`agent_approvals`（`core/checkpoint.py`）
   - `0002_init_knowledge_base`：业务层 `kb_knowledge_bases`、`kb_documents`、`kb_chunks`（`domain/db.py` + `domain/knowledge/models.py`）
   - `0003_init_metrics`：业务层 `ops_daily_metrics`、`ops_channel_daily_metrics`（`domain/db.py` + `domain/metrics/models.py`）
-  - `0004_init_ops_reports`（当前 `head`）：业务层 `ops_reports`（`domain/db.py` + `domain/reports/models.py`）
+  - `0004_init_ops_reports`：业务层 `ops_reports`（`domain/db.py` + `domain/reports/models.py`）
+  - `0005_init_ecommerce_business`（当前 `head`）：业务层 `biz_users`、`biz_products`、`biz_orders`、`biz_order_items`、`biz_refunds`（`domain/db.py` + `domain/business/models.py`）
 
 ### 1.1 `agent_checkpoints`
 
@@ -156,6 +157,18 @@
 | `created_at` / `updated_at` / `published_at` | `DateTime(timezone=True)` | - | UTC 时间（`published_at` 仅成功发布非空） |
 
 复合索引：`ix_ops_reports_tenant_created (tenant_id, created_at)`、`ix_ops_reports_tenant_status (tenant_id, status)`、`ix_ops_reports_tenant_session (tenant_id, session_id)`。
+
+### 2.7 核心业务关系表（`0005_init_ecommerce_business`：用户、商品、订单、订单明细、退款）
+
+> **职责边界**：核心业务台账正式落库 PostgreSQL 16（单测兼容 SQLite），所有表均以 `tenant_id` 为联合主键首位实现强租户隔离；AI 助手通过 `query_business_db`（`sqlglot` AST 白名单 + 强制租户 CTE 包装 + PG `SET LOCAL TRANSACTION READ ONLY` + 5 秒超时）直接只读查库。`extensions/files`（DuckDB 内存沙箱）专用于用户临时上传的自定义表格与附件。
+
+| 表名 | 联合主键 | 主要业务列 | 核心索引 |
+| --- | --- | --- | --- |
+| `biz_users` | `(tenant_id, user_id)` | `username`, `city`, `region`, `member_level`, `signup_date`, `acquisition_channel`, `updated_at` | `tenant+name`, `tenant+level`, `tenant+region`, `tenant+signup` |
+| `biz_products` | `(tenant_id, sku_id)` | `product_name`, `category`, `sub_category`, `brand`, `list_price`, `unit_cost`, `status`, `updated_at` | `tenant+cat+brand`, `tenant+status` |
+| `biz_orders` | `(tenant_id, order_id)` | `user_id`, `order_date`, `order_status`, `channel`, `payment_method`, `shipping_city`, `paid_amount`, `updated_at` | `tenant+user`, `tenant+date`, `tenant+status`, `tenant+channel` |
+| `biz_order_items` | `(tenant_id, item_id)` | `order_id`, `sku_id`, `quantity`, `unit_price`, `discount_amount`, `line_amount`, `updated_at` | `tenant+order`, `tenant+sku` |
+| `biz_refunds` | `(tenant_id, refund_id)` | `order_id`, `refund_date`, `refund_amount`, `refund_reason`, `refund_status`, `updated_at` | `tenant+order`, `tenant+status`, `tenant+date` |
 
 ---
 

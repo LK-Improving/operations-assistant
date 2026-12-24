@@ -41,6 +41,7 @@ class ServiceContainer:
     knowledge_service: Any = None
     metrics_service: Any = None
     report_service: Any = None
+    business_service: Any = None
 
 
 def get_container(request: Request) -> ServiceContainer:

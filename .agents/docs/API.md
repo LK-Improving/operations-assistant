@@ -61,7 +61,14 @@
   - `run_end` 仍是最后一帧；若本轮存在模型真实上报的 Token，将在 `run_end.data.usage` 中返回多步累计总量（`prompt_tokens`、`completion_tokens`、`total_tokens`、`llm_calls`）。
 - **同步接口附加字段（`POST /api/v1/chat/sync`）**：同步返回 `turn_citations: CitationsView | null`、`turn_tables: TablePreviewView | null`。
 - **真流式与受控替换**：`operations_agent` 实时透传 `text_delta`；末尾触发证据守卫或引用角标核验改写时，下发带 `replaced: true` 的 `text_done`（保留末步模型上报的 `usage`），客户端以 `text_done.content` 覆盖已流式显示的草稿。
-- **数据表管理与多表 JOIN（`extensions/files` 启用时挂载 `/api/v1/datasets`）**：
+- **核心业务关系库管理（PostgreSQL 16，`/api/v1/business`）**：
+  - `GET /api/v1/business/status`：返回当前租户 5 张核心业务表（`users` / `products` / `orders` / `order_items` / `refunds`）记录数与存储方言。
+  - `POST /api/v1/business/seed`：幂等初始化当前租户 5 张核心电商业务表到 PostgreSQL（要求 `user`/`admin`）。
+  - `POST /api/v1/business/{resource}/query`：服务端多条件 `AND` 筛选、关键词搜索、排序与分页（`resource` 支持 `users` / `products` / `orders` / `order_items` / `refunds`，强租户隔离）。
+  - `POST /api/v1/business/{resource}/facets`：分类字段去重值及计数统计（供前端下拉与状态标签计数）。
+  - `GET /api/v1/business/{resource}/{record_id}`：查询单条记录及跨表关联上下文（如订单关联客户、商品明细与退款单）。
+  - `POST /api/v1/business/{resource}/import`：导入 `.csv/.tsv/.xlsx` 按主键增量 upsert 写入核心业务表（要求 `user`/`admin`）。
+- **用户临时上传数据表（DuckDB，`extensions/files` 启用时挂载 `/api/v1/datasets`）**：
   - `GET /api/v1/datasets`：列出当前租户可见的表格数据集（支持 `dataset_group`、`q` 筛选）。
   - `POST /api/v1/datasets/import`：导入 `.csv/.tsv/.parquet/.xlsx`（支持 `table_alias`、`dataset_group`、`description`、`persistent=true` 免 TTL 清理；要求 `user`/`admin`）。
   - `POST /api/v1/datasets/seed-ecommerce`：幂等一键导入 5 表电商关联测试集（`users` / `products` / `orders` / `order_items` / `refunds`；要求 `user`/`admin`）。

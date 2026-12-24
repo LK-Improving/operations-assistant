@@ -33,6 +33,7 @@ GRAPH_ALLOWED_TOOLS = tuple(
     [
         "get_metrics",
         "get_channel_metrics",
+        "query_business_db",
         "search_knowledge_base",
         "inspect_table",
         "query_table",
@@ -43,6 +44,7 @@ STEP_ALLOWED_TOOLS = tuple(
     [
         "get_metrics",
         "get_channel_metrics",
+        "query_business_db",
         "search_knowledge_base",
         "inspect_table",
         "query_table",

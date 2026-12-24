@@ -49,7 +49,7 @@ def project_turn_tables(
 
     items: list[TablePreviewItem] = []
     for msg in state.messages[start + 1 :]:
-        if msg.get("role") != "tool" or msg.get("name") != "query_table":
+        if msg.get("role") != "tool" or msg.get("name") not in {"query_table", "query_business_db"}:
             continue
         raw = msg.get("content")
         if not isinstance(raw, str):

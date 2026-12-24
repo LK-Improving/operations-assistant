@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowUpRight, Loader2, X } from 'lucide-react';
 import { Link } from 'umi';
-import { queryDatasetBrowser, type ApiClientOptions } from '@/services/api';
-import type { AttachmentRef } from '@/types/protocol';
+import { fetchBusinessRecordDetail, type ApiClientOptions } from '@/services/api';
 import {
-  findDatasetForAlias,
   formatBusinessCellValue,
   getBadgeToneClass,
   MEMBER_LEVEL_MAP,
@@ -22,7 +20,7 @@ interface RecordDetailDrawerProps {
   row: Record<string, unknown> | null;
   columns: TableColumnConfig[];
   moduleKey?: BusinessModuleKey;
-  allDatasets?: AttachmentRef[];
+  recordId?: string;
   apiOpts: ApiClientOptions;
   onClose: () => void;
 }
@@ -56,7 +54,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   row,
   columns,
   moduleKey,
-  allDatasets = [],
+  recordId,
   apiOpts,
   onClose,
 }) => {
@@ -72,139 +70,36 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   }, [onClose, open]);
 
   useEffect(() => {
-    if (!open || !row || !moduleKey || !apiOpts.token.trim()) {
+    if (!open || !row || !moduleKey || !recordId || !apiOpts.token.trim()) {
       setRelated(EMPTY_RELATED);
       return;
     }
 
     let cancelled = false;
+    setRelated({ ...EMPTY_RELATED, loading: true });
 
-    async function loadRelated() {
-      setRelated({ ...EMPTY_RELATED, loading: true });
-      const usersDs = findDatasetForAlias(allDatasets, 'users');
-      const ordersDs = findDatasetForAlias(allDatasets, 'orders');
-      const itemsDs = findDatasetForAlias(allDatasets, 'order_items');
-      const productsDs = findDatasetForAlias(allDatasets, 'products');
-      const refundsDs = findDatasetForAlias(allDatasets, 'refunds');
+    fetchBusinessRecordDetail(apiOpts, moduleKey, recordId)
+      .then((res) => {
+        if (cancelled) return;
+        setRelated({
+          loading: false,
+          customer: res.related.customer,
+          order: res.related.order,
+          product: res.related.product,
+          items: res.related.items ?? [],
+          productMap: res.related.product_map ?? {},
+          refunds: res.related.refunds ?? [],
+          recentOrders: res.related.recent_orders ?? [],
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setRelated(EMPTY_RELATED);
+      });
 
-      const next: RelatedContextState = { ...EMPTY_RELATED, loading: false };
-
-      try {
-        if (moduleKey === 'orders') {
-          const orderId = String(row?.order_id ?? '').trim();
-          const userId = String(row?.user_id ?? '').trim();
-          const [userRes, itemsRes, refundsRes] = await Promise.all([
-            usersDs && userId
-              ? queryDatasetBrowser(apiOpts, usersDs.attachment_id, {
-                  page: 1,
-                  page_size: 1,
-                  filters: [{ column: 'user_id', op: 'eq', value: userId }],
-                }).catch(() => null)
-              : Promise.resolve(null),
-            itemsDs && orderId
-              ? queryDatasetBrowser(apiOpts, itemsDs.attachment_id, {
-                  page: 1,
-                  page_size: 50,
-                  filters: [{ column: 'order_id', op: 'eq', value: orderId }],
-                }).catch(() => null)
-              : Promise.resolve(null),
-            refundsDs && orderId
-              ? queryDatasetBrowser(apiOpts, refundsDs.attachment_id, {
-                  page: 1,
-                  page_size: 20,
-                  filters: [{ column: 'order_id', op: 'eq', value: orderId }],
-                }).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-
-          next.customer = userRes?.rows?.[0] ?? null;
-          next.items = itemsRes?.rows ?? [];
-          next.refunds = refundsRes?.rows ?? [];
-
-          if (productsDs && next.items.length > 0) {
-            const skuIds = Array.from(
-              new Set(
-                next.items.map((it) => String(it.sku_id ?? '').trim()).filter(Boolean),
-              ),
-            );
-            if (skuIds.length > 0) {
-              const prodRes = await queryDatasetBrowser(apiOpts, productsDs.attachment_id, {
-                page: 1,
-                page_size: Math.min(50, skuIds.length),
-                filters: [{ column: 'sku_id', op: 'in', value: skuIds.join(',') }],
-              }).catch(() => null);
-              for (const p of prodRes?.rows ?? []) {
-                const sid = String(p.sku_id ?? '').trim();
-                if (sid) next.productMap[sid] = p;
-              }
-            }
-          }
-        } else if (moduleKey === 'order_items') {
-          const orderId = String(row?.order_id ?? '').trim();
-          const skuId = String(row?.sku_id ?? '').trim();
-          const [orderRes, prodRes] = await Promise.all([
-            ordersDs && orderId
-              ? queryDatasetBrowser(apiOpts, ordersDs.attachment_id, {
-                  page: 1,
-                  page_size: 1,
-                  filters: [{ column: 'order_id', op: 'eq', value: orderId }],
-                }).catch(() => null)
-              : Promise.resolve(null),
-            productsDs && skuId
-              ? queryDatasetBrowser(apiOpts, productsDs.attachment_id, {
-                  page: 1,
-                  page_size: 1,
-                  filters: [{ column: 'sku_id', op: 'eq', value: skuId }],
-                }).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-          next.order = orderRes?.rows?.[0] ?? null;
-          next.product = prodRes?.rows?.[0] ?? null;
-        } else if (moduleKey === 'refunds') {
-          const orderId = String(row?.order_id ?? '').trim();
-          if (ordersDs && orderId) {
-            const orderRes = await queryDatasetBrowser(apiOpts, ordersDs.attachment_id, {
-              page: 1,
-              page_size: 1,
-              filters: [{ column: 'order_id', op: 'eq', value: orderId }],
-            }).catch(() => null);
-            next.order = orderRes?.rows?.[0] ?? null;
-          }
-        } else if (moduleKey === 'users') {
-          const userId = String(row?.user_id ?? '').trim();
-          if (ordersDs && userId) {
-            const ordersRes = await queryDatasetBrowser(apiOpts, ordersDs.attachment_id, {
-              page: 1,
-              page_size: 10,
-              sort_by: 'order_date',
-              sort_dir: 'desc',
-              filters: [{ column: 'user_id', op: 'eq', value: userId }],
-            }).catch(() => null);
-            next.recentOrders = ordersRes?.rows ?? [];
-          }
-        } else if (moduleKey === 'products') {
-          const skuId = String(row?.sku_id ?? '').trim();
-          if (itemsDs && skuId) {
-            const itemsRes = await queryDatasetBrowser(apiOpts, itemsDs.attachment_id, {
-              page: 1,
-              page_size: 10,
-              filters: [{ column: 'sku_id', op: 'eq', value: skuId }],
-            }).catch(() => null);
-            next.items = itemsRes?.rows ?? [];
-          }
-        }
-      } finally {
-        if (!cancelled) {
-          setRelated(next);
-        }
-      }
-    }
-
-    void loadRelated();
     return () => {
       cancelled = true;
     };
-  }, [allDatasets, apiOpts, moduleKey, open, row]);
+  }, [apiOpts, moduleKey, open, recordId, row]);
 
   if (!open || !row) return null;
 
@@ -289,7 +184,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </div>
             ) : (
               <>
-                {/* 订单 -> 下单用户信息 */}
                 {moduleKey === 'orders' && related.customer ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">
@@ -360,7 +254,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </section>
                 ) : null}
 
-                {/* 订单 -> 购买商品明细 */}
                 {moduleKey === 'orders' ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">
@@ -444,7 +337,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </section>
                 ) : null}
 
-                {/* 订单 -> 售后退款记录 */}
                 {moduleKey === 'orders' ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">
@@ -512,7 +404,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </section>
                 ) : null}
 
-                {/* 订单明细 / 退款 -> 所属订单信息 */}
                 {(moduleKey === 'order_items' || moduleKey === 'refunds') && related.order ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">
@@ -584,7 +475,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </section>
                 ) : null}
 
-                {/* 订单明细 -> 关联商品信息 */}
                 {moduleKey === 'order_items' && related.product ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">
@@ -651,7 +541,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </section>
                 ) : null}
 
-                {/* 用户 -> 近期订单 */}
                 {moduleKey === 'users' ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">
@@ -747,7 +636,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </section>
                 ) : null}
 
-                {/* 商品 -> 近期销售明细 */}
                 {moduleKey === 'products' ? (
                   <section>
                     <div className="mb-sm flex items-center justify-between gap-sm">

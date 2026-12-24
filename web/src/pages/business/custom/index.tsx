@@ -17,7 +17,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Sparkles,
   Table2,
   Trash2,
   Upload,
@@ -29,7 +28,6 @@ import {
   fetchDatasetFacets,
   listDatasets,
   queryDatasetBrowser,
-  seedEcommerceDataset,
   updateDataset,
   type ApiClientOptions,
 } from '@/services/api';
@@ -88,7 +86,7 @@ function formatUploadDate(createdAt?: string | number): string {
 }
 
 export default function CustomTablesManagementPage() {
-  const { connection, goToLogin, mountAttachmentsToNewSession } = useWorkbench();
+  const { connection, mountAttachmentsToNewSession } = useWorkbench();
   const apiOpts = useMemo<ApiClientOptions>(
     () => ({ apiBase: connection.apiBase, token: connection.token }),
     [connection.apiBase, connection.token],
@@ -101,9 +99,8 @@ export default function CustomTablesManagementPage() {
   const [selectedId, setSelectedId] = useState('');
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
 
-  // 导入 / 编辑 / 初始化
+  // 导入 / 编辑
   const [importOpen, setImportOpen] = useState(false);
-  const [seeding, setSeeding] = useState(false);
   const [editingRef, setEditingRef] = useState<AttachmentRef | null>(null);
   const [editGroup, setEditGroup] = useState('');
   const [editDesc, setEditDesc] = useState('');
@@ -162,11 +159,6 @@ export default function CustomTablesManagementPage() {
       return name.includes(q) || desc.includes(q) || grp.includes(q) || cols.includes(q);
     });
   }, [allDatasets, listSearch]);
-
-  const missingCoreCount = useMemo(() => {
-    const present = allDatasets.filter(isCoreBusinessDataset).length;
-    return Math.max(0, 5 - present);
-  }, [allDatasets]);
 
   useEffect(() => {
     setSelectedId((prev) => {
@@ -295,33 +287,6 @@ export default function CustomTablesManagementPage() {
       void runQuery();
     }
   }, [runQuery, selectedRef]);
-
-  async function handleSeedCore() {
-    if (!apiOpts.token.trim()) {
-      goToLogin();
-      return;
-    }
-    setSeeding(true);
-    setNotice(null);
-    try {
-      const res = await seedEcommerceDataset(apiOpts);
-      setNotice({
-        tone: 'ok',
-        text:
-          res.created_count > 0
-            ? `已初始化 ${res.created_count} 个标准业务模块数据，可在左侧「业务管理」目录直接查看。`
-            : '5 个标准业务模块数据均已就绪。',
-      });
-      await loadList();
-    } catch (err) {
-      setNotice({
-        tone: 'error',
-        text: err instanceof Error ? err.message : '初始化示例数据失败。',
-      });
-    } finally {
-      setSeeding(false);
-    }
-  }
 
   async function handleDeleteTable(ref: AttachmentRef) {
     const title = getFriendlyTableName(ref);
@@ -525,28 +490,12 @@ export default function CustomTablesManagementPage() {
               自定义数据表
             </h1>
             <p className="m-0 mt-[2px] font-body text-body-sm text-on-surface-muted">
-              集中查看与检索团队自行上传的 Excel / CSV 台账，系统自动按表格字段名称生成筛选表单。
+              管理用户临时上传的 Excel / CSV 数据文件，支持按字段名称筛选与带入 AI 助手分析（核心业务表已由主数据库托管）。
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-sm">
-          {missingCoreCount > 0 ? (
-            <button
-              type="button"
-              disabled={seeding}
-              onClick={() => void handleSeedCore()}
-              className="inline-flex items-center gap-xs px-md py-sm rounded border border-border-subtle bg-surface hover:bg-surface-subtle text-on-surface font-label text-label-md disabled:opacity-55"
-            >
-              {seeding ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="w-4 h-4 text-primary" aria-hidden="true" />
-              )}
-              <span>初始化标准业务数据</span>
-            </button>
-          ) : null}
-
           <button
             type="button"
             onClick={() => setImportOpen(true)}

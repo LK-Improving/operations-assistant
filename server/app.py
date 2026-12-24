@@ -93,6 +93,7 @@ def create_app(
     knowledge_service: Any = None,
     metrics_service: Any = None,
     report_service: Any = None,
+    business_service: Any = None,
     auto_create_tables: bool = False,
 ) -> FastAPI:
     """构建 FastAPI 服务实例（支持生产 uvicorn 启动与单测依赖注入）。"""
@@ -131,6 +132,7 @@ def create_app(
     need_domain_db = (
         metrics_service is None
         or report_service is None
+        or business_service is None
         or (knowledge_service is None and rag_enabled)
     )
     if need_domain_db:
@@ -156,6 +158,12 @@ def create_app(
             checkpoint_store=store,
         )
 
+    active_business_service: Any = business_service
+    if active_business_service is None and domain_db is not None:
+        from domain.business.service import BusinessDataService
+
+        active_business_service = BusinessDataService(domain_db)
+
     active_kb_service: Any = knowledge_service
     owns_kb_service = False
     if active_kb_service is None and rag_enabled and domain_db is not None and settings is not None:
@@ -168,6 +176,7 @@ def create_app(
     registered_kb_tool_name: str | None = None
     registered_metrics_tools: tuple[str, ...] = ()
     registered_report_tools: tuple[str, ...] = ()
+    registered_business_tools: tuple[str, ...] = ()
 
     assembly = build_business_assembly(mock_mode=resolved_mock_mode)
     if llm_client is None:
@@ -209,12 +218,13 @@ def create_app(
         knowledge_service=active_kb_service,
         metrics_service=active_metrics_service,
         report_service=active_report_service,
+        business_service=active_business_service,
     )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         nonlocal active_kb_service, owns_kb_service
-        nonlocal registered_kb_tool_name, registered_metrics_tools, registered_report_tools
+        nonlocal registered_kb_tool_name, registered_metrics_tools, registered_report_tools, registered_business_tools
         if settings is None:
             _load_project_dotenv()
             if active_kb_service is None and rag_enabled and domain_db is not None:
@@ -239,6 +249,10 @@ def create_app(
             from domain.tools.reports import register_report_tools
 
             registered_report_tools = register_report_tools(registry, active_report_service)
+        if active_business_service is not None:
+            from domain.tools.business import register_business_tools
+
+            registered_business_tools = register_business_tools(registry, active_business_service)
         if extension_manager is not None:
             await extension_manager.startup()
         if active_kb_service is not None:
@@ -260,6 +274,9 @@ def create_app(
             for tool_name in registered_report_tools:
                 registry.unregister_tool(tool_name)
             registered_report_tools = ()
+            for tool_name in registered_business_tools:
+                registry.unregister_tool(tool_name)
+            registered_business_tools = ()
             if active_kb_service is not None and (owns_kb_service or knowledge_service is not None):
                 await active_kb_service.shutdown()
                 if owns_kb_service and settings is None:
@@ -332,6 +349,12 @@ def create_app(
         from server.api.reports import router as reports_router
 
         application.include_router(reports_router, dependencies=protected, responses=errors)
+
+    # 挂载 PostgreSQL 核心业务管理子路由（订单/明细/退款/商品/用户，全路由强制 Bearer 认证）
+    with contextlib.suppress(ImportError):
+        from server.api.business import router as business_router
+
+        application.include_router(business_router, dependencies=protected, responses=errors)
 
     # 仅在 dev/test 且显式启用 AUTH_DEV_LOGIN_ENABLED=true 时挂载本机登录签发路由
     if effective_settings.auth_dev_login_enabled and effective_settings.app_env in {"dev", "test"}:
