@@ -1,5 +1,7 @@
 # ============================================================================
-# lk-agent-runtime 容器化一键编排
+# operations-assistant 容器化一键编排（统一归属 Compose Stack: operations-assistant）
+#   仅启动本地开发基础设施（PostgreSQL 15432 + Qdrant 6333，宿主机运行前后端）：
+#     docker compose --profile dev up -d postgres qdrant
 #   默认轻量启动（零外部组件，自动先跑 migrate 再启 app）：
 #     docker compose up -d --build
 #   一键拉起应用 + Qdrant（需搭配 EXTRAS=rag、ENABLED_EXTENSIONS=rag、RAG_BACKEND=qdrant）：
@@ -7,6 +9,8 @@
 #   完整生产基础设施（应用 + Qdrant + PostgreSQL + Redis）：
 #     EXTRAS=rag,postgres,memory docker compose --profile infra up -d --build
 # ============================================================================
+
+name: operations-assistant
 
 x-app-build: &app-build
   context: .
@@ -87,10 +91,10 @@ services:
       start_period: 15s
     restart: unless-stopped
 
-  # 可选轻量向量库 Qdrant（通过 `--profile rag` 或 `--profile infra` 按需拉起）
+  # 可选轻量向量库 Qdrant（通过 `--profile dev` / `--profile rag` / `--profile infra` 按需拉起）
   qdrant:
-    image: qdrant/qdrant:v1.13.4
-    profiles: ["rag", "infra"]
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.13.2}
+    profiles: ["dev", "rag", "infra"]
     ports:
       - "${QDRANT_PORT:-6333}:6333"
       - "${QDRANT_GRPC_PORT:-6334}:6334"
@@ -108,16 +112,16 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 可选正式环境 PostgreSQL（通过 `--profile infra` 按需拉起）
+  # 可选 PostgreSQL（通过 `--profile dev` / `--profile infra` 按需拉起；默认映射宿主 15432 避免与本机 5432 冲突）
   postgres:
-    image: postgres:16-alpine
-    profiles: ["infra"]
+    image: ${POSTGRES_IMAGE:-postgres:16.6-alpine}
+    profiles: ["dev", "infra"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agent}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent}
       POSTGRES_DB: ${POSTGRES_DB:-agent}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_PORT:-15432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -129,7 +133,7 @@ services:
 
   # 可选正式环境 Redis（供分布式会话锁/缓存扩展，通过 `--profile infra` 按需拉起）
   redis:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7-alpine}
     profiles: ["infra"]
     ports:
       - "${REDIS_PORT:-6379}:6379"

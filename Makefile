@@ -1,6 +1,6 @@
 .PHONY: help sync sync-dev sync-ext migrate migrate-check cli cli-mock serve test lint \
 	verify-core-isolation prune-ext prune-mcp prune-files prune-skills prune-memory prune-rag prune-all-extensions \
-	docker-build docker-up docker-up-rag docker-up-infra docker-down
+	docker-build docker-up docker-up-dev docker-up-rag docker-up-infra docker-down
 
 UV ?= uv
 EXT ?=
@@ -30,6 +30,7 @@ help:
 	@echo "容器化部署命令（支持按 EXTRAS 按需打包扩展）："
 	@echo "  make docker-build [EXTRAS=mcp,rag]  多阶段构建轻量镜像（默认最小内核）"
 	@echo "  make docker-up                      默认轻量拉起（先 migrate 再启 app）"
+	@echo "  make docker-up-dev                  仅拉起本地开发基础设施（Postgres 15432 + Qdrant 6333）"
 	@echo "  make docker-up-rag                  拉起应用 + Qdrant（--profile rag）"
 	@echo "  make docker-up-infra                拉起应用 + Qdrant + Postgres + Redis（--profile infra）"
 	@echo "  make docker-down                    停止并清理全部 Compose 服务"
@@ -97,6 +98,9 @@ docker-build:
 docker-up:
 	docker compose up -d --build
 
+docker-up-dev:
+	docker compose --profile dev up -d postgres qdrant
+
 docker-up-rag:
 	docker compose --profile rag up -d --build
 
@@ -104,4 +108,4 @@ docker-up-infra:
 	docker compose --profile infra up -d --build
 
 docker-down:
-	docker compose --profile rag --profile infra down
+	docker compose --profile dev --profile rag --profile infra down
