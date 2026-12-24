@@ -42,12 +42,12 @@ jobs:
       - name: Run unit tests (with optional extras)
         run: |
           uv sync --frozen --extra dev --extra mcp --extra files --extra rag
-          uv run pytest -v
+          uv run pytest -m "not integration" -v
 
       - name: Run unit tests (with optional mcp & rag extras)
         run: |
           uv sync --frozen --extra dev --extra mcp --extra rag
-          uv run pytest -v
+          uv run pytest -m "not integration" -v
 
   docker-compose-check:
     name: Validate Docker Compose

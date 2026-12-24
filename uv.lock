@@ -1103,6 +1103,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "sqlglot" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -1119,7 +1120,6 @@ files = [
     { name = "pymupdf4llm" },
     { name = "pypdf" },
     { name = "python-docx" },
-    { name = "sqlglot" },
 ]
 mcp = [
     { name = "mcp" },
@@ -1167,7 +1167,7 @@ requires-dist = [
     { name = "rich", specifier = ">=13.9.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.35" },
-    { name = "sqlglot", marker = "extra == 'files'", specifier = ">=25.0.0" },
+    { name = "sqlglot", specifier = ">=25.0.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
 ]
 provides-extras = ["rag", "mcp", "memory", "files", "postgres", "tracing", "dev"]

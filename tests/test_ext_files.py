@@ -388,7 +388,7 @@ async def test_loader_loads_and_unloads_files_extension(
 def _make_multi_sheet_xlsx_bytes(sheet_count: int = 2, cols: int = 4) -> bytes:
     import io
 
-    import openpyxl
+    openpyxl = pytest.importorskip("openpyxl")
 
     wb = openpyxl.Workbook()
     ws1 = wb.active
@@ -682,20 +682,21 @@ async def test_cross_tenant_isolation_mock_403_and_limits(
                 files={"file": ("bomb.xlsx", bad_zip_buf.getvalue(), "application/octet-stream")},
             )
         ).status_code == 422
-        assert (
-            await client.post(
-                "/api/v1/files/upload",
-                headers=alice_a,
-                files={"file": ("many_sheets.xlsx", _make_multi_sheet_xlsx_bytes(sheet_count=3), "application/octet-stream")},
-            )
-        ).status_code == 422
-        assert (
-            await client.post(
-                "/api/v1/files/upload",
-                headers=alice_a,
-                files={"file": ("wide.xlsx", _make_multi_sheet_xlsx_bytes(sheet_count=1, cols=8), "application/octet-stream")},
-            )
-        ).status_code == 422
+        if importlib.util.find_spec("openpyxl") is not None:
+            assert (
+                await client.post(
+                    "/api/v1/files/upload",
+                    headers=alice_a,
+                    files={"file": ("many_sheets.xlsx", _make_multi_sheet_xlsx_bytes(sheet_count=3), "application/octet-stream")},
+                )
+            ).status_code == 422
+            assert (
+                await client.post(
+                    "/api/v1/files/upload",
+                    headers=alice_a,
+                    files={"file": ("wide.xlsx", _make_multi_sheet_xlsx_bytes(sheet_count=1, cols=8), "application/octet-stream")},
+                )
+            ).status_code == 422
         big_csv = "a,b\n" + "".join(f"{i},{i}\n" for i in range(15))
         assert (
             await client.post(

@@ -104,7 +104,8 @@ async def test_m4_hitl_cross_process_restart_e2e(
     monkeypatch.setenv("QDRANT_COLLECTION", os.getenv("E2E_QDRANT_COLLECTION", "agent_knowledge_base"))
 
     base_settings = get_settings()
-    assert base_settings.llm_api_key, "需要 .env 配置真实 DeepSeek LLM_API_KEY"
+    if not base_settings.llm_api_key:
+        pytest.skip("缺少真实 LLM_API_KEY，跳过 M4 端到端测试。")
 
     pub_path, sign = _write_test_jwt_keys(tmp_path)
     tenant_id = "tenant-a"

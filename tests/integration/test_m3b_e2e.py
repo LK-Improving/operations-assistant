@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import openpyxl
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import (
@@ -57,6 +56,7 @@ def _build_orders_csv() -> bytes:
 
 
 def _build_dual_sheet_xlsx() -> bytes:
+    openpyxl = pytest.importorskip("openpyxl")
     wb = openpyxl.Workbook()
     ws1 = wb.active
     assert ws1 is not None

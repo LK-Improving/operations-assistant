@@ -310,6 +310,16 @@ def _infer_scalar(raw: str) -> Any:
         return raw
 
 
+_SQLITE_TYPE_MAP: dict[str, str] = {
+    "BIGINT": "INTEGER",
+    "DOUBLE": "REAL",
+    "BOOLEAN": "INTEGER",
+    "DATE": "TEXT",
+    "TIMESTAMP": "TEXT",
+    "VARCHAR": "TEXT",
+}
+
+
 def _load_source_into_sqlite(
     conn: sqlite3.Connection,
     table_name: str,
@@ -320,6 +330,7 @@ def _load_source_into_sqlite(
 ) -> tuple[str | None, list[str]]:
     resolved_sheet: str | None = None
     sheet_names: list[str] = []
+    schema: list[dict[str, str]] | None = None
     ext = path.suffix.lower()
     if ext in {".csv", ".tsv"}:
         delimiter = "\t" if ext == ".tsv" else ","
@@ -328,7 +339,7 @@ def _load_source_into_sqlite(
         headers = next(reader, [])
         raw_rows = [[_infer_scalar(c) for c in row] for row in reader if row]
     elif ext == ".xlsx":
-        resolved_sheet, sheet_names, headers, _schema, raw_rows = load_xlsx_sheet_data(
+        resolved_sheet, sheet_names, headers, schema, raw_rows = load_xlsx_sheet_data(
             path,
             sheet=sheet,
             config=config,
@@ -341,8 +352,19 @@ def _load_source_into_sqlite(
     if not headers:
         raise ValueError(f"表格 '{table_name}' 为空或缺少表头行。")
     safe_cols = [h.strip() or f"col_{i}" for i, h in enumerate(headers)]
+    if schema is None:
+        schema = infer_columns_schema(safe_cols, raw_rows[:500])
+    sqlite_types = [
+        _SQLITE_TYPE_MAP.get(str(schema[i].get("type", "")).upper(), "TEXT")
+        if i < len(schema)
+        else "TEXT"
+        for i in range(len(safe_cols))
+    ]
     quoted_tbl = f'"{table_name.replace(chr(34), chr(34) * 2)}"'
-    cols_ddl = ", ".join(f'"{c.replace(chr(34), chr(34) * 2)}"' for c in safe_cols)
+    cols_ddl = ", ".join(
+        f'"{c.replace(chr(34), chr(34) * 2)}" {t}'
+        for c, t in zip(safe_cols, sqlite_types, strict=True)
+    )
     conn.execute(f"CREATE TABLE {quoted_tbl} ({cols_ddl})")
     if raw_rows:
         placeholders = ", ".join(["?"] * len(safe_cols))

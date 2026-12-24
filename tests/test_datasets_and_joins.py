@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import time
 from collections.abc import Callable
@@ -55,8 +56,9 @@ async def test_multi_table_join_ecommerce_and_sqlite_fallback(tmp_path: Path) ->
         "JOIN item_agg ia ON o.order_id = ia.order_id "
         "WHERE ABS(o.paid_amount - ia.items_sum) > 0.05"
     )
+    expected_primary_engine = "duckdb" if importlib.util.find_spec("duckdb") is not None else "sqlite_readonly"
     res_duck = execute_readonly_multi_table_query(sources, sql_check, config=cfg, prefer_duckdb=True)
-    assert res_duck["engine"] == "duckdb"
+    assert res_duck["engine"] == expected_primary_engine
     assert res_duck["rows"] == [{"mismatch_cnt": 0}]
     assert res_duck["table_aliases"] == ["users", "products", "orders", "order_items", "refunds"]
 
