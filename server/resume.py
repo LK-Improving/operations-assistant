@@ -17,7 +17,15 @@ from domain.reports.service import (
 )
 from domain.tables_view import TablePreviewView, project_turn_tables
 from domain.tools.reports import PUBLISH_REPORT_TOOL_NAME
-from server.chat import _citations_frame, _operations_frame, _table_preview_frame
+from server.chat import (
+    _bind_session_owner,
+    _can_access_session,
+    _citations_frame,
+    _operations_frame,
+    _session_cancel_owner_key,
+    _session_owner_user_id,
+    _table_preview_frame,
+)
 from server.dependencies import ContainerDep, RuntimeContextDep
 
 router = APIRouter(prefix="/api/v1", tags=["approval"])
@@ -73,10 +81,10 @@ async def get_pending_approval(
     container: ContainerDep,
     ctx: RuntimeContextDep,
 ) -> dict[str, Any]:
-    """查询指定会话当前待人工审批的挂起任务详情（强制按 tenant_id 隔离，跨租户返回 404）。"""
+    """查询指定会话当前待人工审批的挂起任务详情（仅限同租户会话归属人或同租户 admin，否则返回 404）。"""
     sid = session_id.strip()
     latest = await container.checkpoint_store.get_latest_checkpoint(sid)
-    if latest is None or latest.tenant_id != ctx.tenant_id:
+    if latest is None or not _can_access_session(latest, ctx, allow_tenant_admin=True):
         raise HTTPException(
             status_code=404,
             detail={
@@ -103,11 +111,11 @@ async def get_approval_detail(
     container: ContainerDep,
     ctx: RuntimeContextDep,
 ) -> dict[str, Any]:
-    """查询指定审批单终态及关联报告状态（供前端刷新/重启后锁定只读态，跨租户返回 404）。"""
+    """查询指定审批单终态及关联报告状态（仅限同租户会话归属人或同租户 admin，否则返回 404）。"""
     sid = session_id.strip()
     aid = approval_id.strip()
     latest = await container.checkpoint_store.get_latest_checkpoint(sid)
-    if latest is None or latest.tenant_id != ctx.tenant_id:
+    if latest is None or not _can_access_session(latest, ctx, allow_tenant_admin=True):
         raise HTTPException(
             status_code=404,
             detail={
@@ -148,7 +156,11 @@ async def resume_approval(
     """人工审批恢复接口：校验租户与审批人 RBAC -> 禁用覆盖 -> 绑定原始审批单 -> 恢复图并补发单轮帧。"""
     session_id = body.session_id.strip()
     latest = await container.checkpoint_store.get_latest_checkpoint(session_id)
-    if latest is None or latest.tenant_id != ctx.tenant_id or latest.state.pending_approval is None:
+    if (
+        latest is None
+        or not _can_access_session(latest, ctx, allow_tenant_admin=True)
+        or latest.state.pending_approval is None
+    ):
         raise HTTPException(
             status_code=404,
             detail={
@@ -158,6 +170,8 @@ async def resume_approval(
         )
 
     state = latest.state
+    session_owner = _session_owner_user_id(latest)
+    _bind_session_owner(state, tenant_id=latest.tenant_id, user_id=session_owner)
     pending = state.pending_approval
     if body.approval_id is not None and body.approval_id != pending.approval_id:
         raise HTTPException(
@@ -227,8 +241,16 @@ async def resume_approval(
     pending_tool_name = pending.tool_name
     pending_arguments = dict(pending.arguments)
 
+    resume_cancel_owners = {
+        _session_cancel_owner_key(latest.tenant_id, session_owner),
+        _session_cancel_owner_key(latest.tenant_id, reviewer_ctx.user_id),
+    }
+
     if body.stream:
-        cancel_event = container.cancel_manager.register(session_id)
+        cancel_event = container.cancel_manager.register(
+            session_id,
+            owner_keys=resume_cancel_owners,
+        )
 
         async def sse_resume_stream() -> AsyncGenerator[str, None]:
             turn_run_id = ""
@@ -310,7 +332,10 @@ async def resume_approval(
     last_status = "completed"
     aggregated_usage: dict[str, int] | None = None
     rejected_synced = False
-    cancel_event = container.cancel_manager.register(session_id)
+    cancel_event = container.cancel_manager.register(
+        session_id,
+        owner_keys=resume_cancel_owners,
+    )
     event_stream = container.engine.aresume(
         state,
         reviewer_ctx,

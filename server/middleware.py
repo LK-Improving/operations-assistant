@@ -31,7 +31,7 @@ class IdentityMiddleware:
             container.settings.auth_dev_login_enabled
             and container.settings.app_env in {"dev", "test"}
             and scope["method"] == "POST"
-            and scope["path"] == "/api/v1/auth/login"
+            and scope["path"] in {"/api/v1/auth/login", "/api/v1/auth/guest"}
         ):
             peer = scope.get("client")
             if peer and peer[0] in {"127.0.0.1", "::1"}:
@@ -151,12 +151,17 @@ class BaseSessionCancelManager(ABC):
     """同会话在途执行取消信号管理器抽象（默认单机内存实现，多副本可替换为 Redis Pub/Sub）。"""
 
     @abstractmethod
-    def register(self, session_id: str) -> asyncio.Event:
-        """为即将执行的会话注册一个新的取消事件。"""
+    def register(
+        self,
+        session_id: str,
+        *,
+        owner_keys: Iterable[str] | None = None,
+    ) -> asyncio.Event:
+        """为即将执行的会话注册一个新的取消事件（可选绑定允许取消的租户/用户归属键）。"""
 
     @abstractmethod
-    def cancel(self, session_id: str) -> bool:
-        """向指定会话的在途执行发送取消信号；无在途任务返回 False。"""
+    def cancel(self, session_id: str, *, owner_key: str | None = None) -> bool:
+        """向指定会话的在途执行发送取消信号；无在途任务或归属不匹配返回 False。"""
 
     @abstractmethod
     def unregister(self, session_id: str, event: asyncio.Event | None = None) -> None:
@@ -172,15 +177,25 @@ class InMemorySessionCancelManager(BaseSessionCancelManager):
 
     def __init__(self) -> None:
         self._events: dict[str, asyncio.Event] = {}
+        self._owners: dict[str, frozenset[str] | None] = {}
 
-    def register(self, session_id: str) -> asyncio.Event:
+    def register(
+        self,
+        session_id: str,
+        *,
+        owner_keys: Iterable[str] | None = None,
+    ) -> asyncio.Event:
         ev = asyncio.Event()
         self._events[session_id] = ev
+        self._owners[session_id] = frozenset(owner_keys) if owner_keys is not None else None
         return ev
 
-    def cancel(self, session_id: str) -> bool:
+    def cancel(self, session_id: str, *, owner_key: str | None = None) -> bool:
         ev = self._events.get(session_id)
         if ev is None:
+            return False
+        allowed = self._owners.get(session_id)
+        if allowed is not None and owner_key is not None and owner_key not in allowed:
             return False
         ev.set()
         return True
@@ -191,6 +206,7 @@ class InMemorySessionCancelManager(BaseSessionCancelManager):
             return
         if event is None or current is event:
             self._events.pop(session_id, None)
+            self._owners.pop(session_id, None)
 
     def active_sessions(self) -> list[str]:
         return sorted(self._events.keys())

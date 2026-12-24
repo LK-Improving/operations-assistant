@@ -1,8 +1,77 @@
+import { parseAuthUserFromJwt } from '@/services/connection';
 import { emptyOperationsView } from '@/types/protocol';
-import type { ChatSession } from '@/types/uiBlocks';
+import type { ChatSession, ConnectionConfig } from '@/types/uiBlocks';
 
-const SESSIONS_STORAGE_KEY = 'ops-workbench-sessions-v2';
+export const LEGACY_UNSCOPED_SESSIONS_KEY = 'ops-workbench-sessions-v2';
+const SCOPED_SESSIONS_KEY_PREFIX = 'ops-workbench-sessions-v3';
 const MAX_STORED_SESSIONS = 30;
+
+export interface SessionScope {
+  tenantId: string;
+  userId: string;
+  isGuest: boolean;
+}
+
+export function resolveSessionScope(config: ConnectionConfig): SessionScope | null {
+  const token = config.token.trim();
+  if (!token) return null;
+  const user = config.authUser ?? parseAuthUserFromJwt(token);
+  if (user && user.tenantId.trim() && user.userId.trim()) {
+    const roles = user.roles.map((r) => r.trim().toLowerCase());
+    const isGuest =
+      roles.includes('guest') && !roles.includes('admin') && !roles.includes('user');
+    return {
+      tenantId: user.tenantId.trim(),
+      userId: user.userId.trim(),
+      isGuest,
+    };
+  }
+  return {
+    tenantId: 'mock',
+    userId: 'local_guest',
+    isGuest: true,
+  };
+}
+
+export function buildSessionScopeId(scope: SessionScope | null): string | null {
+  if (!scope) return null;
+  const tenant = scope.tenantId.trim();
+  const user = scope.userId.trim();
+  if (!tenant || !user) return null;
+  return `${encodeURIComponent(tenant)}::${encodeURIComponent(user)}`;
+}
+
+export function buildSessionStorageKey(scope: SessionScope | null): string | null {
+  const scopeId = buildSessionScopeId(scope);
+  if (!scopeId) return null;
+  return `${SCOPED_SESSIONS_KEY_PREFIX}:${scopeId}`;
+}
+
+function getStorageForScope(scope: SessionScope): Storage | null {
+  if (typeof window === 'undefined') return null;
+  // 访客会话仅保存在当前标签页 sessionStorage，退出或关闭即销毁，避免残留与跨账号串读
+  return scope.isGuest ? window.sessionStorage : window.localStorage;
+}
+
+export function clearLegacyUnscopedSessions(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LEGACY_UNSCOPED_SESSIONS_KEY);
+  } catch {
+    // 忽略浏览器存储访问异常
+  }
+}
+
+export function clearStoredSessions(scope: SessionScope | null): void {
+  if (!scope || typeof window === 'undefined') return;
+  const key = buildSessionStorageKey(scope);
+  if (!key) return;
+  try {
+    getStorageForScope(scope)?.removeItem(key);
+  } catch {
+    // 忽略浏览器存储访问异常
+  }
+}
 
 export function createEmptySession(): ChatSession {
   const now = Date.now();
@@ -18,10 +87,14 @@ export function createEmptySession(): ChatSession {
   };
 }
 
-export function loadStoredSessions(): ChatSession[] {
-  if (typeof window === 'undefined') return [createEmptySession()];
+export function loadStoredSessions(scope: SessionScope | null): ChatSession[] {
+  clearLegacyUnscopedSessions();
+  if (!scope || typeof window === 'undefined') return [createEmptySession()];
+  const key = buildSessionStorageKey(scope);
+  const storage = getStorageForScope(scope);
+  if (!key || !storage) return [createEmptySession()];
   try {
-    const raw = window.localStorage.getItem(SESSIONS_STORAGE_KEY);
+    const raw = storage.getItem(key);
     if (!raw) return [createEmptySession()];
     const parsed = JSON.parse(raw) as ChatSession[];
     if (!Array.isArray(parsed) || parsed.length === 0) {
@@ -57,11 +130,14 @@ export function loadStoredSessions(): ChatSession[] {
   }
 }
 
-export function saveStoredSessions(sessions: ChatSession[]): void {
-  if (typeof window === 'undefined') return;
+export function saveStoredSessions(scope: SessionScope | null, sessions: ChatSession[]): void {
+  if (!scope || typeof window === 'undefined') return;
+  const key = buildSessionStorageKey(scope);
+  const storage = getStorageForScope(scope);
+  if (!key || !storage) return;
   try {
     const trimmed = sessions.slice(0, MAX_STORED_SESSIONS);
-    window.localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(trimmed));
+    storage.setItem(key, JSON.stringify(trimmed));
   } catch {
     // 忽略配额溢出，避免阻断对话
   }

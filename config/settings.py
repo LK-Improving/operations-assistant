@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     auth_dev_login_password: SecretStr = SecretStr("")
     auth_dev_login_tenant_id: str = "tenant-a"
     auth_dev_login_roles: str = "admin"
+    auth_dev_login_extra_accounts: SecretStr = SecretStr("")
+    auth_dev_guest_login_enabled: bool = True
     auth_dev_login_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
 
     # --- 可插拔扩展动态开关 ---

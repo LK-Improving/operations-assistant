@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import secrets
 import time
 from collections.abc import Callable
@@ -273,6 +274,20 @@ async def test_missing_lifespan_fails_closed(jwt_settings: Settings) -> None:
             "auth_dev_login_password": SecretStr("secret-pw"),
             "auth_dev_login_roles": "superadmin",
         },
+        {
+            "app_env": "dev",
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "dev-admin",
+            "auth_dev_login_password": SecretStr("secret-pw"),
+            "auth_dev_login_extra_accounts": SecretStr("badformat"),
+        },
+        {
+            "app_env": "dev",
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "dev-admin",
+            "auth_dev_login_password": SecretStr("secret-pw"),
+            "auth_dev_login_extra_accounts": SecretStr("user:pw123:superadmin"),
+        },
     ],
 )
 async def test_dev_login_invalid_config_prevents_startup(
@@ -374,3 +389,145 @@ async def test_dev_login_disabled_by_default_and_loopback_flow(
                 "/api/v1/auth/login", json={"username": "demo", "password": password}
             )
             assert ext_resp.status_code == 401
+
+
+async def test_dev_login_extra_accounts_and_guest_flow(
+    jwt_settings: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from cryptography.hazmat.primitives.serialization import NoEncryption, PrivateFormat
+
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_path = tmp_path / "issuer_private.pem"
+    pub_path = tmp_path / "issuer.pem"
+    priv_path.write_bytes(
+        priv_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    )
+    pub_path.write_bytes(
+        priv_key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    )
+    admin_pwd = secrets.token_urlsafe(12)
+    user_pwd = secrets.token_urlsafe(12)
+
+    # 默认关闭时，/api/v1/auth/guest 同样不放行
+    disabled_app = identity_app(jwt_settings)
+    async with (
+        disabled_app.router.lifespan_context(disabled_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=disabled_app), base_url="http://test"
+        ) as client,
+    ):
+        resp = await client.post("/api/v1/auth/guest")
+        assert resp.status_code == 401
+
+    # 重复用户名启动 fail-closed 报错
+    dup_settings = jwt_settings.model_copy(
+        update={
+            "app_env": "test",
+            "auth_jwt_public_key_path": str(pub_path),
+            "auth_jwt_private_key_path": str(priv_path),
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "admin",
+            "auth_dev_login_password": SecretStr(admin_pwd),
+            "auth_dev_login_extra_accounts": SecretStr(f"admin:{user_pwd}:user"),
+        }
+    )
+    dup_app = create_app(dup_settings)
+    dup_app.state.container.checkpoint_store.initialize = AsyncMock()
+    with pytest.raises(ValueError, match="重复"):
+        async with dup_app.router.lifespan_context(dup_app):
+            pytest.fail("unexpected startup with duplicate username")
+
+    # 简写多账号 + 访客登录完整链路
+    shorthand_settings = jwt_settings.model_copy(
+        update={
+            "app_env": "test",
+            "auth_jwt_public_key_path": str(pub_path),
+            "auth_jwt_private_key_path": str(priv_path),
+            "auth_dev_login_enabled": True,
+            "auth_dev_login_username": "admin",
+            "auth_dev_login_password": SecretStr(admin_pwd),
+            "auth_dev_login_tenant_id": "tenant-a",
+            "auth_dev_login_roles": "admin",
+            "auth_dev_login_extra_accounts": SecretStr(f"user:{user_pwd}:user"),
+            "auth_dev_guest_login_enabled": True,
+            "auth_dev_login_ttl_seconds": 3600,
+        }
+    )
+    app = identity_app(shorthand_settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        bad = await client.post(
+            "/api/v1/auth/login", json={"username": "user", "password": "wrong"}
+        )
+        assert bad.status_code == 401
+        assert bad.json()["detail"]["error"] == "INVALID_CREDENTIALS"
+        assert user_pwd not in bad.text and user_pwd not in caplog.text
+
+        user_login = await client.post(
+            "/api/v1/auth/login", json={"username": "user", "password": user_pwd}
+        )
+        assert user_login.status_code == 200
+        user_payload = user_login.json()
+        assert user_payload["user_id"] == "user"
+        assert user_payload["tenant_id"] == "tenant-a"
+        assert user_payload["tenant_roles"] == ["user"]
+        assert user_pwd not in user_login.text
+
+        me_user = await client.get(
+            "/test-identity", headers={"Authorization": f"Bearer {user_payload['access_token']}"}
+        )
+        assert me_user.status_code == 200
+        assert me_user.json()["user_id"] == "user"
+        assert me_user.json()["roles"] == ["user"]
+
+        guest_login = await client.post("/api/v1/auth/guest")
+        assert guest_login.status_code == 200
+        guest_payload = guest_login.json()
+        assert guest_payload["user_id"] == "guest"
+        assert guest_payload["tenant_id"] == "tenant-a"
+        assert guest_payload["tenant_roles"] == ["guest"]
+
+        me_guest = await client.get(
+            "/test-identity", headers={"Authorization": f"Bearer {guest_payload['access_token']}"}
+        )
+        assert me_guest.status_code == 200
+        assert me_guest.json()["user_id"] == "guest"
+        assert me_guest.json()["tenant_id"] == "tenant-a"
+        assert me_guest.json()["roles"] == ["guest"]
+
+        remote = httpx.ASGITransport(app=app, client=("192.0.2.1", 80))
+        async with httpx.AsyncClient(transport=remote, base_url="http://test") as external:
+            ext_guest = await external.post("/api/v1/auth/guest")
+            assert ext_guest.status_code == 401
+
+    # JSON 数组格式额外账号 + 显式关闭访客登录返回 403 GUEST_LOGIN_DISABLED
+    json_accounts = json.dumps(
+        [{"username": "analyst", "password": user_pwd, "roles": ["user"], "tenant_id": "tenant-b"}]
+    )
+    json_settings = shorthand_settings.model_copy(
+        update={
+            "auth_dev_login_extra_accounts": SecretStr(json_accounts),
+            "auth_dev_guest_login_enabled": False,
+        }
+    )
+    json_app = identity_app(json_settings)
+    async with (
+        json_app.router.lifespan_context(json_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=json_app), base_url="http://test"
+        ) as client,
+    ):
+        analyst_resp = await client.post(
+            "/api/v1/auth/login", json={"username": "analyst", "password": user_pwd}
+        )
+        assert analyst_resp.status_code == 200
+        analyst_payload = analyst_resp.json()
+        assert analyst_payload["user_id"] == "analyst"
+        assert analyst_payload["tenant_id"] == "tenant-b"
+        assert analyst_payload["tenant_roles"] == ["user"]
+
+        guest_disabled = await client.post("/api/v1/auth/guest")
+        assert guest_disabled.status_code == 403
+        assert guest_disabled.json()["detail"]["error"] == "GUEST_LOGIN_DISABLED"

@@ -26,6 +26,43 @@ function readStoredMeta(): StoredMeta {
   }
 }
 
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  const parts = token.trim().split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const binary =
+      typeof atob === 'function'
+        ? atob(padded)
+        : typeof Buffer !== 'undefined'
+          ? Buffer.from(padded, 'base64').toString('binary')
+          : '';
+    if (!binary) return null;
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const jsonText = new TextDecoder().decode(bytes);
+    const parsed = JSON.parse(jsonText) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseAuthUserFromJwt(token: string): AuthUserMeta | null {
+  const claims = decodeJwtPayload(token);
+  if (!claims) return null;
+  const sub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+  const tenantId = typeof claims.tenant_id === 'string' ? claims.tenant_id.trim() : '';
+  const rawRoles = claims.tenant_roles;
+  if (!sub || !tenantId || !Array.isArray(rawRoles) || rawRoles.length === 0) {
+    return null;
+  }
+  const roles = rawRoles.map((r) => String(r).trim()).filter(Boolean);
+  if (roles.length === 0) return null;
+  const expiresAt = typeof claims.exp === 'number' && Number.isFinite(claims.exp) ? claims.exp : 0;
+  return { userId: sub, tenantId, roles, expiresAt };
+}
+
 function readStoredAuthUser(): AuthUserMeta | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -49,7 +86,7 @@ export function loadConnectionConfig(): ConnectionConfig {
     const sessionToken = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
     if (sessionToken !== null && sessionToken.trim()) {
       token = sessionToken.trim();
-      authUser = readStoredAuthUser();
+      authUser = readStoredAuthUser() ?? parseAuthUserFromJwt(token);
     }
   }
   return {
@@ -62,12 +99,16 @@ export function loadConnectionConfig(): ConnectionConfig {
 }
 
 export function saveConnectionConfig(config: ConnectionConfig): ConnectionConfig {
+  const trimmedToken = config.token.trim();
+  const resolvedAuthUser = trimmedToken
+    ? (config.authUser ?? parseAuthUserFromJwt(trimmedToken))
+    : null;
   const normalized: ConnectionConfig = {
     apiBase: config.apiBase.trim().replace(/\/$/, ''),
-    token: config.token.trim(),
+    token: trimmedToken,
     workspaceName: config.workspaceName.trim() || '山水编辑部',
     dataModeLabel: config.dataModeLabel.trim(),
-    authUser: config.token.trim() ? (config.authUser ?? null) : null,
+    authUser: resolvedAuthUser,
   };
 
   if (typeof window !== 'undefined') {

@@ -928,6 +928,24 @@ export async function loginWithPassword(
   return (await response.json()) as LoginResponse;
 }
 
+export async function loginAsGuest(apiBase: string): Promise<LoginResponse> {
+  const response = await fetch(resolveUrl(apiBase, '/api/v1/auth/guest'), {
+    method: 'POST',
+  });
+  if (response.status === 403) {
+    throw new ApiHttpError('当前环境未开启访客登录。', 403, 'GUEST_LOGIN_DISABLED');
+  }
+  if (response.status === 404 || response.status === 401) {
+    throw new ApiHttpError(
+      '后端未开启本地访客登录（请在 .env 设置 AUTH_DEV_LOGIN_ENABLED=true 并重启服务）。',
+      response.status,
+      'GUEST_LOGIN_UNAVAILABLE',
+    );
+  }
+  if (!response.ok) throw await parseStructuredApiError(response);
+  return (await response.json()) as LoginResponse;
+}
+
 export async function listDatasets(
   options: ApiClientOptions,
   params?: { dataset_group?: string; q?: string },

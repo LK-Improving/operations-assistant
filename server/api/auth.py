@@ -33,3 +33,23 @@ async def dev_login(
             status_code=401,
             detail={"error": "INVALID_CREDENTIALS", "message": "账号或密码错误。"},
         ) from exc
+
+
+@router.post("/guest", response_model=IssuedToken)
+async def dev_guest_login(
+    container: ContainerDep,
+) -> IssuedToken:
+    """仅限本机 dev/test 环境的免密访客登录接口（固定签发只读 guest 角色短期 RS256 JWT）。"""
+    provider = container.dev_login_provider
+    if provider is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "AUTH_UNAVAILABLE", "message": "本地开发登录服务尚未初始化。"},
+        )
+    try:
+        return provider.issue_guest_token()
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "GUEST_LOGIN_DISABLED", "message": "当前环境未开启访客登录。"},
+        ) from exc

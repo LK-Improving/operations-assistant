@@ -7,15 +7,37 @@ import {
   saveConnectionConfig,
 } from '@/services/connection';
 import {
+  buildSessionScopeId,
+  clearStoredSessions,
   createEmptySession,
   loadStoredSessions,
+  resolveSessionScope,
   saveStoredSessions,
+  type SessionScope,
 } from '@/services/sessions';
 import type { AttachmentRef, DataSourceStatus } from '@/types/protocol';
 import type { ChatSession, ConnectionConfig } from '@/types/uiBlocks';
 
+interface SessionBucket {
+  scopeId: string | null;
+  scope: SessionScope | null;
+  items: ChatSession[];
+  activeId: string;
+}
+
+function createBucketForScope(scope: SessionScope | null): SessionBucket {
+  const items = loadStoredSessions(scope);
+  return {
+    scopeId: buildSessionScopeId(scope),
+    scope,
+    items,
+    activeId: items[0]?.id ?? createEmptySession().id,
+  };
+}
+
 interface WorkbenchContextValue {
   connection: ConnectionConfig;
+  identityScopeKey: string;
   updateConnection: (next: ConnectionConfig) => void;
   logoutToken: () => void;
   goToLogin: () => void;
@@ -38,17 +60,28 @@ const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
 
 export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [connection, setConnection] = useState<ConnectionConfig>(() => loadConnectionConfig());
-  const [sessions, setSessions] = useState<ChatSession[]>(() => loadStoredSessions());
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => {
-    const initial = loadStoredSessions();
-    return initial[0]?.id ?? createEmptySession().id;
-  });
+  const currentScope = useMemo(() => resolveSessionScope(connection), [connection]);
+  const currentScopeId = useMemo(() => buildSessionScopeId(currentScope), [currentScope]);
+  const [sessionBucket, setSessionBucket] = useState<SessionBucket>(() =>
+    createBucketForScope(resolveSessionScope(loadConnectionConfig())),
+  );
   const [dataSourceStatus, setDataSourceStatus] = useState<DataSourceStatus | null>(null);
   const [dataSourceError, setDataSourceError] = useState(false);
   const [pendingMount, setPendingMount] = useState<{
     sessionId: string;
     refs: AttachmentRef[];
   } | null>(null);
+
+  const resetForUnauthenticated = useCallback((prevScope: SessionScope | null) => {
+    if (prevScope?.isGuest) {
+      clearStoredSessions(prevScope);
+    }
+    clearStoredToken();
+    setDataSourceStatus(null);
+    setDataSourceError(false);
+    setPendingMount(null);
+    setSessionBucket(createBucketForScope(null));
+  }, []);
 
   const refreshDataSourceStatus = useCallback(async () => {
     const trimmedToken = connection.token.trim();
@@ -71,7 +104,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setDataSourceStatus(null);
       setDataSourceError(true);
       if (err instanceof ApiHttpError && err.status === 401) {
-        clearStoredToken();
+        resetForUnauthenticated(currentScope);
         setConnection((prev) => ({ ...prev, token: '', authUser: null }));
         if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
           const target = `${window.location.pathname}${window.location.search}`;
@@ -83,39 +116,66 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
     }
-  }, [connection.apiBase, connection.token]);
+  }, [connection.apiBase, connection.token, currentScope, resetForUnauthenticated]);
 
   useEffect(() => {
     void refreshDataSourceStatus();
   }, [refreshDataSourceStatus]);
 
+  // 当身份作用域（租户 + 用户）变化时，原子切换对应会话桶，严禁跨账号/跨租户残留
   useEffect(() => {
-    saveStoredSessions(sessions);
-  }, [sessions]);
+    if (sessionBucket.scopeId !== currentScopeId) {
+      setSessionBucket(createBucketForScope(currentScope));
+      setPendingMount(null);
+    }
+  }, [currentScope, currentScopeId, sessionBucket.scopeId]);
 
-  // 确保 activeSessionId 始终指向有效会话
+  // 仅当内存会话桶与当前登录身份完全一致时才落盘，杜绝切换瞬间的竞态串写
+  useEffect(() => {
+    if (!sessionBucket.scope || sessionBucket.scopeId !== currentScopeId) {
+      return;
+    }
+    saveStoredSessions(sessionBucket.scope, sessionBucket.items);
+  }, [sessionBucket, currentScopeId]);
+
+  const sessions = sessionBucket.items;
+  const activeSessionId = sessionBucket.activeId;
+
+  // 确保 activeSession 始终指向有效会话
   const activeSession = useMemo(() => {
     return sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? createEmptySession();
   }, [sessions, activeSessionId]);
 
   useEffect(() => {
     if (activeSession.id !== activeSessionId) {
-      setActiveSessionId(activeSession.id);
+      setSessionBucket((prev) => ({ ...prev, activeId: activeSession.id }));
     }
   }, [activeSession.id, activeSessionId]);
 
-  const updateConnection = useCallback((next: ConnectionConfig) => {
-    const saved = saveConnectionConfig(next);
-    setConnection(saved);
-  }, []);
+  const updateConnection = useCallback(
+    (next: ConnectionConfig) => {
+      const saved = saveConnectionConfig(next);
+      const nextScope = resolveSessionScope(saved);
+      const nextScopeId = buildSessionScopeId(nextScope);
+      if (nextScopeId !== currentScopeId) {
+        if (currentScope?.isGuest) {
+          clearStoredSessions(currentScope);
+        }
+        setDataSourceStatus(null);
+        setDataSourceError(false);
+        setPendingMount(null);
+        setSessionBucket(createBucketForScope(nextScope));
+      }
+      setConnection(saved);
+    },
+    [currentScope, currentScopeId],
+  );
 
   const logoutToken = useCallback(() => {
-    clearStoredToken();
-    setDataSourceStatus(null);
-    setDataSourceError(false);
+    resetForUnauthenticated(currentScope);
     setConnection((prev) => ({ ...prev, token: '', authUser: null }));
     history.replace('/login');
-  }, []);
+  }, [currentScope, resetForUnauthenticated]);
 
   const goToLogin = useCallback(() => {
     const target =
@@ -128,28 +188,32 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const selectSession = useCallback((id: string) => {
-    setActiveSessionId(id);
+    setSessionBucket((prev) => ({ ...prev, activeId: id }));
   }, []);
 
   const createNewSession = useCallback((): ChatSession => {
-    const existingEmpty = sessions.find(
+    const existingEmpty = sessionBucket.items.find(
       (s) => s.messages.length === 0 && s.status === 'ready',
     );
     if (existingEmpty) {
-      setActiveSessionId(existingEmpty.id);
+      setSessionBucket((prev) => ({ ...prev, activeId: existingEmpty.id }));
       return existingEmpty;
     }
     const created = createEmptySession();
-    setSessions((prev) => [created, ...prev]);
-    setActiveSessionId(created.id);
+    setSessionBucket((prev) => ({
+      ...prev,
+      items: [created, ...prev.items],
+      activeId: created.id,
+    }));
     return created;
-  }, [sessions]);
+  }, [sessionBucket.items]);
 
   const updateSession = useCallback(
     (id: string, updater: (prev: ChatSession) => ChatSession) => {
-      setSessions((prev) =>
-        prev.map((session) => (session.id === id ? updater(session) : session)),
-      );
+      setSessionBucket((prev) => ({
+        ...prev,
+        items: prev.items.map((session) => (session.id === id ? updater(session) : session)),
+      }));
     },
     [],
   );
@@ -165,20 +229,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } catch {
         // 忽略远端清理异常
       }
-      setSessions((prev) => {
-        const remaining = prev.filter((item) => item.id !== id);
+      setSessionBucket((prev) => {
+        const remaining = prev.items.filter((item) => item.id !== id);
         if (remaining.length === 0) {
           const fresh = createEmptySession();
-          setActiveSessionId(fresh.id);
-          return [fresh];
+          return { ...prev, items: [fresh], activeId: fresh.id };
         }
-        if (id === activeSessionId) {
-          setActiveSessionId(remaining[0].id);
-        }
-        return remaining;
+        return {
+          ...prev,
+          items: remaining,
+          activeId: id === prev.activeId ? remaining[0].id : prev.activeId,
+        };
       });
     },
-    [activeSessionId, connection.apiBase, connection.token],
+    [connection.apiBase, connection.token],
   );
 
   const dataSourceHealthy = Boolean(dataSourceStatus?.connected) && !dataSourceError;
@@ -207,9 +271,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return current;
   }, [pendingMount]);
 
+  const identityScopeKey = currentScopeId ?? 'anonymous';
+
   const value = useMemo<WorkbenchContextValue>(
     () => ({
       connection,
+      identityScopeKey,
       updateConnection,
       logoutToken,
       goToLogin,
@@ -229,6 +296,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }),
     [
       connection,
+      identityScopeKey,
       updateConnection,
       logoutToken,
       goToLogin,

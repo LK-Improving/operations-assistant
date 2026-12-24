@@ -7,12 +7,13 @@ import {
   FileText,
   Loader2,
   ShieldCheck,
+  User,
   XCircle,
 } from 'lucide-react';
 import { history, useLocation } from 'umi';
 import { BrandLogo } from '@/components/BrandLogo';
 import { useWorkbench } from '@/context/WorkbenchContext';
-import { loginWithPassword } from '@/services/api';
+import { loginAsGuest, loginWithPassword } from '@/services/api';
 
 const HIGHLIGHTS = [
   {
@@ -45,11 +46,17 @@ export default function LoginPage() {
   const location = useLocation();
   const { connection, updateConnection } = useWorkbench();
 
-  const [username, setUsername] = useState(connection.authUser?.userId || '');
+  const initialUsername =
+    connection.authUser?.userId && connection.authUser.userId !== 'guest'
+      ? connection.authUser.userId
+      : '';
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [guestLoading, setGuestLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const busy = loading || guestLoading;
 
   const isExpired = useMemo(() => {
     const params = new URLSearchParams(location.search);
@@ -85,6 +92,30 @@ export default function LoginPage() {
       setErrorMsg(err instanceof Error ? err.message : '登录失败，请确认后端服务已启动。');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleGuestLogin() {
+    setGuestLoading(true);
+    setErrorMsg('');
+    try {
+      const result = await loginAsGuest(connection.apiBase);
+      updateConnection({
+        ...connection,
+        token: result.access_token,
+        authUser: {
+          userId: result.user_id,
+          tenantId: result.tenant_id,
+          roles: result.tenant_roles,
+          expiresAt: result.expires_at,
+        },
+      });
+      setPassword('');
+      history.replace(redirectTarget);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '访客登录失败，请确认后端服务已启动。');
+    } finally {
+      setGuestLoading(false);
     }
   }
 
@@ -240,13 +271,33 @@ export default function LoginPage() {
 
             <button
               type="submit"
-              disabled={loading}
+              disabled={busy}
               className="mt-1 w-full h-11 inline-flex items-center justify-center gap-sm rounded bg-primary text-on-primary hover:bg-primary-hover disabled:opacity-60 font-label text-label-lg font-medium transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : null}
               <span>{loading ? '登录中…' : '登录'}</span>
             </button>
           </form>
+
+          <div className="my-5 flex items-center gap-md" aria-hidden="true">
+            <div className="flex-1 h-px bg-border-subtle" />
+            <span className="font-label text-[12px] text-on-surface-muted">或</span>
+            <div className="flex-1 h-px bg-border-subtle" />
+          </div>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleGuestLogin}
+            className="w-full h-11 inline-flex items-center justify-center gap-sm rounded border border-border-subtle bg-surface text-on-surface hover:bg-surface-subtle hover:border-primary/40 disabled:opacity-60 font-label text-label-lg font-medium transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+          >
+            {guestLoading ? (
+              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <User className="w-4 h-4 text-on-surface-muted" aria-hidden="true" />
+            )}
+            <span>{guestLoading ? '正在进入访客模式…' : '访客登录（只读体验）'}</span>
+          </button>
         </section>
       </main>
     </div>

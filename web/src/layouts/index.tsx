@@ -144,9 +144,43 @@ function resolveBreadcrumbs(pathname: string): string[] {
   return ['运营助手'];
 }
 
+function resolveRoleBadge(roles?: string[]): {
+  label: string;
+  code: string;
+  className: string;
+} {
+  const list = roles ?? [];
+  if (list.includes('admin')) {
+    return {
+      label: '管理员',
+      code: 'admin',
+      className: 'bg-primary/10 text-primary border-primary/20',
+    };
+  }
+  if (list.includes('user')) {
+    return {
+      label: '业务成员',
+      code: 'user',
+      className: 'bg-surface-subtle text-on-surface border-border-subtle',
+    };
+  }
+  if (list.includes('guest')) {
+    return {
+      label: '访客',
+      code: 'guest',
+      className: 'bg-warning-container text-on-warning-container border-warning-border',
+    };
+  }
+  return {
+    label: '成员',
+    code: list[0] || 'member',
+    className: 'bg-surface-subtle text-on-surface-muted border-border-subtle',
+  };
+}
+
 const ShellContent: React.FC = () => {
   const location = useLocation();
-  const { connection, logoutToken } = useWorkbench();
+  const { connection, identityScopeKey, logoutToken } = useWorkbench();
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     business: true,
@@ -156,6 +190,10 @@ const ShellContent: React.FC = () => {
   const hasToken = Boolean(connection.token.trim());
   const isLoginPage = location.pathname === '/login';
   const displayName = connection.authUser?.userId || '已登录用户';
+  const roleBadge = useMemo(
+    () => resolveRoleBadge(connection.authUser?.roles),
+    [connection.authUser?.roles],
+  );
 
   useEffect(() => {
     for (const node of NAV_NODES) {
@@ -336,6 +374,11 @@ const ShellContent: React.FC = () => {
                 <span className="font-label text-label-lg text-on-surface max-w-[140px] truncate">
                   {displayName}
                 </span>
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-[1px] font-label text-[11px] leading-[16px] font-medium shrink-0 ${roleBadge.className}`}
+                >
+                  {roleBadge.label}
+                </span>
               </span>
               <ChevronDown
                 className={`w-3.5 h-3.5 text-on-surface-muted shrink-0 transition-transform duration-state-change ${
@@ -346,11 +389,24 @@ const ShellContent: React.FC = () => {
             </button>
 
             {userMenuOpen ? (
-              <div className="absolute left-0 right-0 top-full pt-2 z-40">
+              <div className="absolute right-0 top-full pt-2 z-40 min-w-[184px]">
                 <div
                   role="menu"
                   className="w-full rounded-md border border-border-subtle bg-surface shadow-lg p-1"
                 >
+                  <div className="px-2.5 py-2 border-b border-border-subtle/80 mb-1">
+                    <div className="font-label text-[12px] leading-[16px] text-on-surface-muted">
+                      当前角色
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-between gap-sm">
+                      <span className="font-label text-[13px] font-medium text-on-surface">
+                        {roleBadge.label}
+                      </span>
+                      <span className="font-mono text-[11px] text-on-surface-muted">
+                        {roleBadge.code}
+                      </span>
+                    </div>
+                  </div>
                   <button
                     type="button"
                     role="menuitem"
@@ -371,8 +427,11 @@ const ShellContent: React.FC = () => {
           </div>
         </header>
 
-        {/* 主内容出口 */}
-        <main className="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col">
+        {/* 主内容出口（按租户+用户作用域重置页面本地状态，防切换账号残留） */}
+        <main
+          key={identityScopeKey}
+          className="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col"
+        >
           <Outlet />
         </main>
       </div>

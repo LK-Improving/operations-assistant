@@ -115,6 +115,43 @@ def _resolve_optional_file_store(request: Request, container: ServiceContainer) 
     return getattr(request.app.state, "files_store", None)
 
 
+_SESSION_OWNER_USER_KEY = "session_owner_user_id"
+_SESSION_OWNER_TENANT_KEY = "session_owner_tenant_id"
+
+
+def _session_cancel_owner_key(tenant_id: str, user_id: str) -> str:
+    return f"{tenant_id}:{user_id}"
+
+
+def _session_owner_user_id(latest: Any) -> str:
+    """返回会话不可变归属人 user_id（跨 admin 审批恢复后仍保持原始发起人，兼容历史快照回退 latest.user_id）。"""
+    raw = latest.state.data.get(_SESSION_OWNER_USER_KEY)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return str(latest.user_id)
+
+
+def _can_access_session(
+    latest: Any,
+    ctx: RuntimeContext,
+    *,
+    allow_tenant_admin: bool = False,
+) -> bool:
+    """同时强制租户隔离与会话归属人隔离；审批等管理场景可显式放行同租户 admin。"""
+    if latest.tenant_id != ctx.tenant_id:
+        return False
+    if _session_owner_user_id(latest) == ctx.user_id:
+        return True
+    return allow_tenant_admin and ctx.has_role("admin")
+
+
+def _bind_session_owner(state: AgentState, *, tenant_id: str, user_id: str) -> None:
+    if not str(state.data.get(_SESSION_OWNER_USER_KEY) or "").strip():
+        state.data[_SESSION_OWNER_USER_KEY] = user_id
+    if not str(state.data.get(_SESSION_OWNER_TENANT_KEY) or "").strip():
+        state.data[_SESSION_OWNER_TENANT_KEY] = tenant_id
+
+
 async def _prepare_chat_state(
     request: Request,
     container: ServiceContainer,
@@ -122,11 +159,11 @@ async def _prepare_chat_state(
     session_id: str,
     body: ChatRequest,
 ) -> tuple[AgentState, bool]:
-    """加载会话最新 Checkpoint 并完成租户隔离、审批拦截、暂停态校验与附件引用归属核验。"""
+    """加载会话最新 Checkpoint 并完成租户+归属人隔离、审批拦截、暂停态校验与附件引用归属核验。"""
     file_store = _resolve_optional_file_store(request, container)
     latest = await container.checkpoint_store.get_latest_checkpoint(session_id)
-    # A-11：防不同租户撞自定义 session_id 串读或覆盖他人 Checkpoint
-    if latest is not None and latest.tenant_id != ctx.tenant_id:
+    # A-11：防跨租户或同租户跨用户（如 guest/其他 user）撞 session_id 串读或劫持他人对话
+    if latest is not None and not _can_access_session(latest, ctx, allow_tenant_admin=False):
         raise HTTPException(
             status_code=404,
             detail={
@@ -145,6 +182,7 @@ async def _prepare_chat_state(
                 },
             )
         state = latest.state
+        _bind_session_owner(state, tenant_id=latest.tenant_id, user_id=_session_owner_user_id(latest))
         _guard_no_pending_approval(state, session_id)
         if latest.status != "paused" and state.paused_state is None:
             raise HTTPException(
@@ -169,6 +207,10 @@ async def _prepare_chat_state(
         return state, True
 
     state = latest.state if latest is not None else AgentState()
+    if latest is not None:
+        _bind_session_owner(state, tenant_id=latest.tenant_id, user_id=_session_owner_user_id(latest))
+    else:
+        _bind_session_owner(state, tenant_id=ctx.tenant_id, user_id=ctx.user_id)
     _guard_no_pending_approval(state, session_id)
     _attach_refs_to_state(state, body.attachments, ctx=ctx, file_store=file_store)
     return state, False
@@ -302,13 +344,13 @@ async def _maybe_prewrite_pending_report(
     )
 
 
-async def _require_tenant_session(
+async def _require_owned_session(
     container: ServiceContainer,
     session_id: str,
-    tenant_id: str,
+    ctx: RuntimeContext,
 ) -> Any:
     latest = await container.checkpoint_store.get_latest_checkpoint(session_id)
-    if latest is None or latest.tenant_id != tenant_id:
+    if latest is None or not _can_access_session(latest, ctx, allow_tenant_admin=False):
         raise HTTPException(
             status_code=404,
             detail={"error": "SESSION_NOT_FOUND", "message": f"未找到会话 '{session_id}' 的 Checkpoint。"},
@@ -328,7 +370,10 @@ async def chat_sse(
     run_ctx = ctx.model_copy(update={"session_id": session_id})
 
     state, is_paused_resume = await _prepare_chat_state(request, container, run_ctx, session_id, body)
-    cancel_event = container.cancel_manager.register(session_id)
+    cancel_event = container.cancel_manager.register(
+        session_id,
+        owner_keys={_session_cancel_owner_key(run_ctx.tenant_id, run_ctx.user_id)},
+    )
 
     async def sse_event_stream() -> AsyncGenerator[str, None]:
         turn_run_id = ""
@@ -404,7 +449,10 @@ async def chat_sync(
     run_ctx = ctx.model_copy(update={"session_id": session_id})
 
     state, is_paused_resume = await _prepare_chat_state(request, container, run_ctx, session_id, body)
-    cancel_event = container.cancel_manager.register(session_id)
+    cancel_event = container.cancel_manager.register(
+        session_id,
+        owner_keys={_session_cancel_owner_key(run_ctx.tenant_id, run_ctx.user_id)},
+    )
 
     last_trace_id = run_ctx.trace_id
     turn_run_id = ""
@@ -470,19 +518,11 @@ async def cancel_session_run(
     ctx: RuntimeContextDep,
     body: CancelSessionRequest | None = None,
 ) -> CancelSessionResponse:
-    """显式暂停指定会话的在途执行任务（客户端点击暂停时立即触发后端中断、落盘 paused 并释放锁）。"""
+    """显式暂停指定会话的在途执行任务（强制租户+归属人隔离，客户端点击暂停时立即触发中断并释放锁）。"""
     _ = body
     sid = session_id.strip()
-    latest = await container.checkpoint_store.get_latest_checkpoint(sid)
-    if latest is not None and latest.tenant_id != ctx.tenant_id:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": "SESSION_NOT_FOUND",
-                "message": f"未找到会话 '{sid}' 的在途任务或 Checkpoint。",
-            },
-        )
-    if container.cancel_manager.cancel(sid):
+    owner_key = _session_cancel_owner_key(ctx.tenant_id, ctx.user_id)
+    if container.cancel_manager.cancel(sid, owner_key=owner_key):
         return CancelSessionResponse(
             session_id=sid,
             cancelled=True,
@@ -490,7 +530,8 @@ async def cancel_session_run(
             message=f"已向会话 '{sid}' 发送暂停信号，引擎将在安全断点落盘并释放会话锁。",
         )
 
-    if latest is None:
+    latest = await container.checkpoint_store.get_latest_checkpoint(sid)
+    if latest is None or not _can_access_session(latest, ctx, allow_tenant_admin=False):
         raise HTTPException(
             status_code=404,
             detail={
@@ -515,7 +556,7 @@ async def get_operations_view(
     ctx: RuntimeContextDep,
 ) -> OperationsView:
     """返回会话级聚合业务投影。不包含 Checkpoint、消息历史或 trace。"""
-    latest = await _require_tenant_session(container, session_id.strip(), ctx.tenant_id)
+    latest = await _require_owned_session(container, session_id.strip(), ctx)
     return project_session_operations(latest.state)
 
 
@@ -561,16 +602,16 @@ async def get_session_state(
     container: ContainerDep,
     ctx: RuntimeContextDep,
 ) -> dict[str, Any]:
-    """查询指定会话的最新 Checkpoint 快照与挂起审批状态（跨租户返回 404）。"""
+    """查询指定会话的最新 Checkpoint 快照与挂起审批状态（跨租户或非会话归属人返回 404）。"""
     sid = session_id.strip()
-    latest = await _require_tenant_session(container, sid, ctx.tenant_id)
+    latest = await _require_owned_session(container, sid, ctx)
     pending = await container.checkpoint_store.get_pending_approval(sid)
     return {
         "session_id": sid,
         "checkpoint_id": latest.checkpoint_id,
         "parent_checkpoint_id": latest.parent_checkpoint_id,
         "graph_name": latest.graph_name,
-        "user_id": latest.user_id,
+        "user_id": _session_owner_user_id(latest),
         "status": latest.status,
         "created_at": latest.created_at.isoformat(),
         "state_summary": latest.state.summary(),
@@ -584,10 +625,10 @@ async def delete_session(
     container: ContainerDep,
     ctx: RuntimeContextDep,
 ) -> dict[str, Any]:
-    """清理指定会话的全部 Checkpoint 与审批记录（跨租户返回 404）。"""
+    """清理指定会话的全部 Checkpoint 与审批记录（跨租户或非会话归属人返回 404）。"""
     sid = session_id.strip()
     latest = await container.checkpoint_store.get_latest_checkpoint(sid)
-    if latest is not None and latest.tenant_id != ctx.tenant_id:
+    if latest is not None and not _can_access_session(latest, ctx, allow_tenant_admin=False):
         raise HTTPException(
             status_code=404,
             detail={"error": "SESSION_NOT_FOUND", "message": f"未找到会话 '{sid}'。"},

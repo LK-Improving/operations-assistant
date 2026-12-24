@@ -12,7 +12,9 @@
   - 必填 `sub`、`tenant_id` 为 1 至 128 字符的可打印标识，无首尾空白。每枚令牌仅绑定一个租户。必填 `tenant_roles` 为非空字符串数组，仅接受 `guest`、`user`、`admin`，映射到 RuntimeContext.roles。签发方须从可信成员记录生成，不能从客户端资料复制。切换租户需重新签发。
   - `platform_roles` 和通用 `roles` 一律忽略。平台管理员没有隐含的租户角色。旧 `X-User-Id`、`X-User-Roles`、`X-Tenant-Id` 不生效。`X-Session-Id` 仅用于定位。身份认证不保证会话、审批或附件归属隔离。
   - 本地 Mock 也要求 Bearer 凭证，仅允许回环客户端，身份固定为 `mock/local_guest`，角色为 `guest`。配置见 README。所有模式均在读取请求体、会话加锁和开流之前认证。
-  - **本地开发登录例外（默认关闭）**：仅当 `APP_ENV` 为 `dev`/`test`、`AUTH_MODE=jwt` 且显式设置 `AUTH_DEV_LOGIN_ENABLED=true` 时，挂载回环地址限定的 `POST /api/v1/auth/login`（请求体 `{username, password}`，返回 `{access_token, token_type, expires_in, expires_at, user_id, tenant_id, tenant_roles}`），使用 `AUTH_JWT_PRIVATE_KEY_PATH` 签发短期 RS256 JWT；凭证错误返回 `401 INVALID_CREDENTIALS`。生产环境默认不挂载且禁止启用（启动 fail-closed 报错）。
+  - **本地开发登录例外（默认关闭）**：仅当 `APP_ENV` 为 `dev`/`test`、`AUTH_MODE=jwt` 且显式设置 `AUTH_DEV_LOGIN_ENABLED=true` 时，挂载回环地址限定的以下端点，均使用 `AUTH_JWT_PRIVATE_KEY_PATH` 签发短期 RS256 JWT（生产环境默认不挂载且禁止启用，启动 fail-closed 报错）：
+    - `POST /api/v1/auth/login`：请求体 `{username, password}`，返回 `{access_token, token_type, expires_in, expires_at, user_id, tenant_id, tenant_roles}`；支持主账号（`AUTH_DEV_LOGIN_USERNAME`/`PASSWORD`/`ROLES`）与额外测试账号（`AUTH_DEV_LOGIN_EXTRA_ACCOUNTS`）；凭证错误返回 `401 INVALID_CREDENTIALS`。
+    - `POST /api/v1/auth/guest`：无请求体，在 `AUTH_DEV_GUEST_LOGIN_ENABLED=true`（默认开启）时免密签发固定 `user_id="guest"`、`tenant_roles=["guest"]` 的只读访客短期 JWT；关闭时返回 `403 GUEST_LOGIN_DISABLED`。
 - **同会话并发锁中间件**（`server/middleware.py`）：
   - 保护路径前缀：`/api/v1/chat`、`/api/v1/resume`（写方法 `POST`/`PUT`/`PATCH`/`DELETE`）。
   - 注意：`POST /api/v1/sessions/{session_id}/cancel` **不受**写锁拦截，确保客户端在 SSE 流推送期间点击暂停能立即触达后端取消管理器，并在流收尾后由中间件 `finally` 立即释放会话锁。
@@ -100,7 +102,7 @@
 
 ## 4. 人工审批恢复与复盘报告（`server/resume.py`、`server/api/reports.py`）
 
-> **M4 租户隔离与双层 RBAC**：`server/chat.py`（会话读写删/取消/撞 `session_id`）与 `server/resume.py`（审批查询与恢复）均先核验 `latest.tenant_id == ctx.tenant_id`，跨租户统一返回 `404`。`publish_operations_report` 允许 `user`/`admin` 发起（`guest`/`mock` 禁用），**严格限定仅 `admin` 可批准/拒绝/执行发布**（默认 `REPORTS_REQUIRE_FOUR_EYES=false`，设 `true` 可启用发起人与审批人分离）。
+> **M4 租户隔离、会话归属人隔离与双层 RBAC**：`server/chat.py`（对话读写/续跑/快照/运营投影/取消/删除及在途取消信号）同时强制核验 `tenant_id == ctx.tenant_id` 与会话不可变归属人 `session_owner_user_id == ctx.user_id`，跨租户或同租户非归属人（含 `guest`/其他成员）统一返回 `404`；`server/resume.py`（审批查询与恢复）允许同租户归属人或同租户 `admin` 访问，其余统一返回 `404`。`publish_operations_report` 允许 `user`/`admin` 发起（`guest`/`mock` 禁用），**严格限定仅 `admin` 可批准/拒绝/执行发布**（默认 `REPORTS_REQUIRE_FOUR_EYES=false`，设 `true` 可启用发起人与审批人分离）。
 
 ### `GET /api/v1/approvals/{session_id}`
 - **200 响应**：`ApprovalRecord`（`approval_id`、`session_id`、`checkpoint_id`、`tool_call_id`、`tool_name`、`arguments`、`requested_by`、`required_roles`、`status`、`reviewer_id`、`review_comment`、`created_at`、`resolved_at`）。
@@ -196,6 +198,7 @@
 | `400` | `EMPTY_FILE` / `INVALID_ATTACHMENT` | 上传空文件或非法附件元数据 |
 | `401` | `UNAUTHENTICATED` | 凭证缺失、重复或无效，返回 `WWW-Authenticate: Bearer` |
 | `401` | `INVALID_CREDENTIALS` | 仅 `dev/test` 启用 `AUTH_DEV_LOGIN_ENABLED=true` 时的 `POST /api/v1/auth/login` 账号或密码错误 |
+| `403` | `GUEST_LOGIN_DISABLED` | 仅 `dev/test` 启用本地登录但关闭 `AUTH_DEV_GUEST_LOGIN_ENABLED=false` 时的 `POST /api/v1/auth/guest` |
 | `503` | `AUTH_UNAVAILABLE` | 未运行 ASGI lifespan，认证组件不可用 |
 | `403` | `APPROVAL_PERMISSION_DENIED` | 审批人角色不满足挂起工具所需 `roles` |
 | `403` | `ATTACHMENT_FORBIDDEN` | 跨用户访问或删除无权附件 |

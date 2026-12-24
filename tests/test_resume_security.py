@@ -20,7 +20,7 @@ from domain.reports.models import OpsReportORM
 from domain.reports.service import OpsReportService
 from domain.tools.reports import PUBLISH_REPORT_TOOL_NAME
 from server.app import create_app
-from server.middleware import BaseSessionLockManager
+from server.middleware import BaseSessionLockManager, InMemorySessionCancelManager
 from tests.metrics_helpers import create_seeded_metrics_service
 
 
@@ -425,5 +425,129 @@ async def test_concurrent_resume_requests_only_publish_once(
             assert total == 1 and pub == 1
         finally:
             await check_db.dispose()
+    finally:
+        await domain_db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_same_tenant_cross_user_session_and_approval_isolation(
+    tmp_path: Path,
+    jwt_settings: Settings,
+    sign_token: Callable[..., str],
+) -> None:
+    """同租户内不同用户（如 guest / 其他 user）严禁串读、续聊、取消或删除他人会话与审批单。"""
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'same_tenant_iso.db').as_posix()}"
+    settings = jwt_settings.model_copy(
+        update={
+            "database_url": db_url,
+            "checkpoint_backend": "sqlite",
+            "enabled_extensions": "",
+        }
+    )
+    domain_db, metrics_svc = await create_seeded_metrics_service(db_url)
+    ckpt_store = SQLAlchemyCheckpointStore(db_url)
+    report_svc = OpsReportService(domain_db, checkpoint_store=ckpt_store)
+    app = create_app(
+        settings,
+        checkpoint_store=ckpt_store,
+        metrics_service=metrics_svc,
+        report_service=report_svc,
+        llm_client=_make_hitl_llm(),
+        auto_create_tables=True,
+    )
+
+    admin_a = {"Authorization": f"Bearer {sign_token(sub='admin', tenant_id='tenant-a', tenant_roles=['admin'])}"}
+    user_a = {"Authorization": f"Bearer {sign_token(sub='analyst_a', tenant_id='tenant-a', tenant_roles=['user'])}"}
+    user_b = {"Authorization": f"Bearer {sign_token(sub='analyst_b', tenant_id='tenant-a', tenant_roles=['user'])}"}
+    guest_a = {"Authorization": f"Bearer {sign_token(sub='guest', tenant_id='tenant-a', tenant_roles=['guest'])}"}
+
+    sid_admin = "sess_admin_private_1"
+    sid_user = "sess_user_hitl_1"
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            # 1. admin 在 tenant-a 发起会话
+            admin_turn = await client.post(
+                "/api/v1/chat/sync",
+                headers=admin_a,
+                json={"session_id": sid_admin, "message": "你好"},
+            )
+            assert admin_turn.status_code == 200
+
+            # 2. 同租户 guest 与其他 user 尝试读写/续聊/取消/删除 admin 会话 -> 全部 404
+            for intruder_headers in (guest_a, user_b):
+                for method, url, payload in [
+                    ("GET", f"/api/v1/sessions/{sid_admin}", None),
+                    ("GET", f"/api/v1/sessions/{sid_admin}/operations", None),
+                    ("POST", f"/api/v1/sessions/{sid_admin}/cancel", {}),
+                    ("DELETE", f"/api/v1/sessions/{sid_admin}", None),
+                    ("POST", "/api/v1/chat/sync", {"session_id": sid_admin, "message": "劫持会话"}),
+                    ("POST", "/api/v1/chat", {"session_id": sid_admin, "message": "劫持流式会话"}),
+                ]:
+                    resp = await client.request(method, url, headers=intruder_headers, json=payload)
+                    assert resp.status_code == 404, (method, url, resp.status_code, resp.text)
+
+            # 确认 admin 的会话完好无损
+            admin_state = await client.get(f"/api/v1/sessions/{sid_admin}", headers=admin_a)
+            assert admin_state.status_code == 200
+            assert admin_state.json()["user_id"] == "admin"
+
+            # 3. user_a 发起需审批复盘报告 -> 同租户 guest / user_b 不可窥探或审批（404）
+            u_turn = await client.post(
+                "/api/v1/chat",
+                headers=user_a,
+                json={"session_id": sid_user, "message": "生成并发布昨日运营复盘报告"},
+            )
+            assert u_turn.status_code == 200
+            aid = next(d for n, d in _parse_sse(u_turn.text) if n == "approval_required")["data"]["approval_id"]
+
+            for intruder_headers in (guest_a, user_b):
+                for method, url, payload in [
+                    ("GET", f"/api/v1/approvals/{sid_user}", None),
+                    ("GET", f"/api/v1/approvals/{sid_user}/{aid}", None),
+                    ("POST", "/api/v1/resume", {"session_id": sid_user, "approval_id": aid, "approved": True}),
+                ]:
+                    resp = await client.request(method, url, headers=intruder_headers, json=payload)
+                    assert resp.status_code == 404, (method, url, resp.status_code, resp.text)
+
+            # 同租户 admin 可查看并批准审批，但不能直接劫持 user_a 的对话发送消息
+            admin_hijack = await client.post(
+                "/api/v1/chat/sync",
+                headers=admin_a,
+                json={"session_id": sid_user, "message": "越权插话"},
+            )
+            assert admin_hijack.status_code == 404
+
+            admin_view_appr = await client.get(f"/api/v1/approvals/{sid_user}", headers=admin_a)
+            assert admin_view_appr.status_code == 200
+            admin_approve = await client.post(
+                "/api/v1/resume",
+                headers=admin_a,
+                json={"session_id": sid_user, "approval_id": aid, "approved": True, "stream": False},
+            )
+            assert admin_approve.status_code == 200
+
+            # 审批后会话归属人仍锁定为 analyst_a，user_a 可正常查询快照并继续对话
+            u_state = await client.get(f"/api/v1/sessions/{sid_user}", headers=user_a)
+            assert u_state.status_code == 200
+            assert u_state.json()["user_id"] == "analyst_a"
+            u_followup = await client.post(
+                "/api/v1/chat/sync",
+                headers=user_a,
+                json={"session_id": sid_user, "message": "你好"},
+            )
+            assert u_followup.status_code == 200
+
+            # 在途取消管理器亦按租户+用户归属键隔离
+            cancel_mgr = InMemorySessionCancelManager()
+            ev = cancel_mgr.register("live_sid", owner_keys={"tenant-a:admin"})
+            assert cancel_mgr.cancel("live_sid", owner_key="tenant-a:guest") is False
+            assert cancel_mgr.cancel("live_sid", owner_key="tenant-b:admin") is False
+            assert not ev.is_set()
+            assert cancel_mgr.cancel("live_sid", owner_key="tenant-a:admin") is True
+            assert ev.is_set()
     finally:
         await domain_db.dispose()

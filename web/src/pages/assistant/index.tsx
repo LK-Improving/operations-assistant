@@ -177,6 +177,12 @@ export default function AssistantWorkbenchPage() {
   const abortRef = useRef<AbortController | null>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
   const isBusy = busySessionId !== null;
   const isCurrentSessionBusy = busySessionId === activeSession.id;
 
